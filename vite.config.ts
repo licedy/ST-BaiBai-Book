@@ -3,12 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { defineConfig } from 'vitest/config';
 
-// 浏览器从 /scripts/extensions/third-party/ST-BaiBai-Book/dist/index.js 加载,
-// 想 import 宿主 ST 的模块时需要算出从 dist/ 回到 ST public/ 根的相对路径。
+// 浏览器从 /scripts/extensions/third-party/ST-BaiBai-Book/bundle/index.js 加载,
+// 想 import 宿主 ST 的模块时需要算出从 bundle/ 回到 ST public/ 根的相对路径。
 // `@sillytavern/scripts/xxx` -> `../../../../../scripts/xxx.js`,并标为 external,
 // 这样 ST 自身的代码不会被打进我们的包里,运行时浏览器直接走相对路径。
 const relative_sillytavern_path = path.relative(
-  path.join(__dirname, 'dist'),
+  path.join(__dirname, 'bundle'),
   __dirname.substring(0, __dirname.lastIndexOf('public') + 'public'.length),
 );
 
@@ -76,9 +76,10 @@ export default defineConfig(({ mode }) => ({
       },
       external: id => id in globals,
     },
-    outDir: 'dist',
-    emptyOutDir: false,
-    sourcemap: mode === 'production' ? true : 'inline',
+    outDir: 'bundle',
+    emptyOutDir: true,
+    copyPublicDir: false,
+    sourcemap: mode === 'production' ? false : 'inline',
     minify: mode === 'production',
     target: 'esnext',
   },

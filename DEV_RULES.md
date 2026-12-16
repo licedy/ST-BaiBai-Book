@@ -14,9 +14,9 @@
   - 后端 REST 端点（如 `src/api/client.ts` 的代理转发、`src/api/baibaoku.ts` 的 `/api/plugins/baibaoku/v1/*`、`src/st/upload.ts` 的 `/api/images/upload`、`src/memory/update.ts` 的 `/api/extensions/*`）及动态导入（`/script.js`、`/scripts/world-info.js`）在 TauriTavern 不可用或行为不同时，必须可安全降级（例如向量存储自动回退至 `src/memory/vector/store.ts` 的本地 IndexedDB 实现）。
 
 ### 1.2 仓库形态与工程结构保护
-- 严格保持本仓库原有的 SillyTavern 扩展结构（`manifest.json` + `src/` + `scripts/` + `dist/`）。
+- 严格保持本仓库原有的 SillyTavern 扩展结构（`manifest.json` + `src/` + `scripts/` + `bundle/`）。
 - **严禁**将本项目改造成独立网页应用（SPA 独立站）。
-- **严禁**在根目录擅自新增 `server.js`、`server.ts`、`index.html` 等破坏插件结构的入口，严禁破坏现有目录层级与打包入口配置（`vite.config.ts`、`tsconfig.json`）。经用户明确批准，仅保留完全隔离在 `scripts/preview-server.mjs`（对应 `package.json` 的 `dev` 脚本）的纯静态网页发布台（仅展示版本号、产物状态与更新日志，不加载也不模拟插件运行）用于消除开发平台端口报错，该文件严禁被 `src/` 或 `dist/` 引用。
+- **严禁**在根目录擅自新增 `server.js`、`server.ts`、`index.html` 等破坏插件结构的入口，严禁破坏现有目录层级与打包入口配置（`vite.config.ts`、`tsconfig.json`）。经用户明确批准，仅保留完全隔离在 `scripts/preview-server.mjs`（对应 `package.json` 的 `dev` 脚本）的纯静态网页发布台（仅展示版本号、产物状态与更新日志，不加载也不模拟插件运行）用于消除开发平台端口报错，该文件严禁被 `src/` 或 `bundle/` 引用。
 - **Shadow DOM 与 Vue 架构红线**：
   - 主 UI 挂载于 Shadow DOM（`src/index.ts`），楼内面板挂载于各楼层 Shadow DOM（`src/floorPanel.ts`）；**严禁使用 `<Teleport to="body">`**，弹窗统一 Teleport 至 `src/state/ui.ts` 暴露的 shadow 内 `modalHost`（`src/App.vue` 内的 `.bbs-root` 直接子级）。
   - `src/pages/` 下的所有页面组件必须保持**单一根节点**，避免 `App.vue` 的 `<Transition mode="out-in">` 切页空白。
@@ -28,15 +28,16 @@
 
 ### 1.3 模块拆分与构建规则
 - 严格沿用现有按职责拆分的模块结构：`src/pages/`（页面）、`src/components/`（通用组件）、`src/memory/`（核心引擎与子系统）、`src/memory/vector/`（向量检索）、`src/api/`（网络与设置）、`src/st/`（宿主桥接）、`src/public/`（公开只读 API）、`src/state/`（UI 状态）、`src/styles/`（样式）。**严禁把已拆分的模块重新堆回单个巨型文件**。
-- **构建产物生效机制**：
-  - 源码位于 `src/`，酒馆实际加载 `manifest.json` 指向的 `dist/index.js`（及同级 `dist/index.css`）。修改源码不会直接生效。
-  - 每次完成代码修改后，**必须**执行类型检查、测试与构建，确认 `dist/` 产物已同步更新：
+- **构建产物生效机制与防上下文污染红线**：
+  - 源码位于 `src/`，酒馆实际加载 `manifest.json` 指向的 `bundle/index.js`（及同级 `bundle/index.css`；输出目录使用 `bundle/` 而非 `dist/` 是为了绕开 AI Studio 推送 GitHub 默认忽略 `dist/` 的限制，生产构建关闭 `.map` 以控制体积）。修改源码不会直接生效。
+  - **严禁读取 `bundle/` 成品文件**：日常阅读代码、定位问题、全文检索时，**禁止打开或扫描 `bundle/` 目录下的压缩构建产物**（搜索请限定在 `src/` / `scripts/` 或显式排除 `bundle/`），避免 1MB+ 压缩文件白白消耗上下文额度。
+  - 每次完成代码修改后，**必须**执行类型检查、测试与构建，确认 `bundle/` 产物已同步更新：
     ```bash
     npx vue-tsc --noEmit
     npm test
     npm run build
     ```
-  - `npm run build` 会自动先执行 `prebuild`（`node scripts/sync-version.mjs`）再由 Vite 输出到 `dist/`。由于 AI Studio 平台推送 GitHub 时会默认跳过 `dist/`，本仓库已配置 `.github/workflows/build.yml`，每次推送源码到 GitHub 后由 GitHub Actions 自动执行 `npm run build` 并将最新 `dist/` 与 `manifest.json` 提交回仓库。
+  - `npm run build` 会自动先执行 `prebuild`（`node scripts/sync-version.mjs`）再由 Vite 输出到 `bundle/`，随后直接从 AI Studio 推送 GitHub 即可随仓库一并生效。
 
 ---
 
@@ -93,8 +94,8 @@
 - 每次完成经用户确认的代码修改、功能迭代或 Bug 修复后，必须同步递增插件版本号（遵循语义化版本，常规修复递增补丁位，如 `1.3.7` → `1.3.8`）。
 - **需同步更新的文件链路**：
   1. 修改 `package.json` 中的 `"version"` 字段（版本号唯一真源）；
-  2. 运行 `npm run build`（自动触发 `node scripts/sync-version.mjs`），同步更新 `manifest.json` 中的 `"version"` 与 `"js": "dist/index.js?ver=..."`，并将新版本通过 `vite.config.ts` 注入 `dist/index.js`（即 `src/version.ts` 中的 `PLUGIN_VERSION`）；
-  3. 确认 `package.json`、`manifest.json` 与 `dist/` 构建产物中的版本号三者完全一致。
+  2. 运行 `npm run build`（自动触发 `node scripts/sync-version.mjs`），同步更新 `manifest.json` 中的 `"version"` 与 `"js": "bundle/index.js?ver=..."`，并将新版本通过 `vite.config.ts` 注入 `bundle/index.js`（即 `src/version.ts` 中的 `PLUGIN_VERSION`）；
+  3. 确认 `package.json`、`manifest.json` 与 `bundle/` 构建产物中的版本号三者完全一致。
 
 ### 5.2 更新日志（`CHANGELOG.md`）维护
 - 每次完成确认后的改动，必须将本次更新记录**追加写入根目录 `CHANGELOG.md` 顶部**（按时间倒序），包含：**更新日期（YYYY-MM-DD）、版本号、具体改动条目**（区分新增/修复/适配等）。

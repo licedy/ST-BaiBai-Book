@@ -95,8 +95,8 @@ function renderReleasePageHtml() {
   const manifestVersion = String(manifest.version || '0.0.0');
   const versionSynced = pkgVersion === manifestVersion;
 
-  const distJs = readFileStat('dist/index.js');
-  const distCss = readFileStat('dist/index.css');
+  const distJs = readFileStat('bundle/index.js');
+  const distCss = readFileStat('bundle/index.css');
   const allReady = versionSynced && distJs.exists && distCss.exists;
   const changelogHtml = renderChangelogHtml();
 
@@ -309,17 +309,17 @@ function renderReleasePageHtml() {
       </div>
       <div class="stat-card">
         <div class="stat-label">扩展脚本产物</div>
-        <div class="stat-val">dist/index.js</div>
+        <div class="stat-val">bundle/index.js</div>
         <div class="stat-sub">${distJs.exists ? `${escapeHtml(distJs.sizeText)} · ${escapeHtml(distJs.mtime)}` : '尚未生成，请执行 npm run build'}</div>
       </div>
       <div class="stat-card">
         <div class="stat-label">样式产物</div>
-        <div class="stat-val">dist/index.css</div>
+        <div class="stat-val">bundle/index.css</div>
         <div class="stat-sub">${distCss.exists ? `${escapeHtml(distCss.sizeText)} · ${escapeHtml(distCss.mtime)}` : '尚未生成，请执行 npm run build'}</div>
       </div>
       <div class="stat-card">
         <div class="stat-label">扩展入口</div>
-        <div class="stat-val">${escapeHtml(manifest.js || 'dist/index.js')}</div>
+        <div class="stat-val">${escapeHtml(manifest.js || 'bundle/index.js')}</div>
         <div class="stat-sub">最低客户端版本 ${escapeHtml(manifest.minimum_client_version || '-')}</div>
       </div>
     </section>
@@ -328,8 +328,8 @@ function renderReleasePageHtml() {
       <h2>安装与打包说明</h2>
       <ol class="steps">
         <li>本仓库为原生酒馆扩展，直接运行在 <strong>SillyTavern</strong> 与 <strong>TauriTavern</strong>（桌面端 / 移动端 WebView）中，而非独立网页应用。</li>
-        <li>修改 <code>src/</code> 源码后，执行 <code>npm test</code> 与 <code>npm run build</code>，即可同步更新 <code>manifest.json</code> 与 <code>dist/</code> 构建产物。</li>
-        <li>将本仓库推送至 GitHub 或直接放入酒馆扩展目录，刷新酒馆即可加载最新版本的 <code>dist/index.js</code>。</li>
+        <li>修改 <code>src/</code> 源码后，执行 <code>npm test</code> 与 <code>npm run build</code>，即可同步更新 <code>manifest.json</code> 与 <code>bundle/</code> 构建产物。</li>
+        <li>将本仓库推送至 GitHub 或直接放入酒馆扩展目录，刷新酒馆即可加载最新版本的 <code>bundle/index.js</code>。</li>
       </ol>
     </section>
 
