@@ -174,6 +174,22 @@ export interface UiPrefs {
 export type Verbosity = 'detailed' | 'concise';
 
 /**
+ * 正文内置摘要（标签直提）设置。
+ * 开启后，摘要引擎优先从目标 AI 楼正文的自定义标签中直接解析摘要（0 API 消耗），
+ * 解析不到或正文为空时自动回退至原有 API 摘要流程。
+ */
+export interface InlineSummarySettings {
+  /** 是否开启「优先从正文标签读取摘要」（默认关闭，保持原有行为不变） */
+  enabled: boolean;
+  /** 正文摘要标签名（不带尖括号，默认 MemoryOS） */
+  tagName: string;
+  /** 插件内部清洗正文时自动剔除该标签块（向量召回/重写/API 摘要用，不改动聊天原文；默认开启） */
+  stripInClean: boolean;
+  /** 注册仅显示层 ST 正则在聊天窗口中隐藏该标签（不影响提示词与原文；默认关闭，避免与用户美化正则冲突） */
+  hideInDisplay: boolean;
+}
+
+/**
  * 注入设置:各状态块是否注入**主模型**(生成正文的请求)。
  * 只影响 buildStateInjectionText;副 API 摘要始终看到全量状态、照常记录(防重复记录),不受此影响。
  * 依赖关系:NPC 名册的在场分档与物品清单的可达判定都走场景树,
@@ -218,6 +234,8 @@ export interface ApiSettings {
   apiPresets: SharedApiPresetSettings;
   /** 自动摘要开关。开启即一并启用:自动隐藏、正文时间标签、积压拦截(不再各自独立开关)。 */
   autoSummaryEnabled: boolean;
+  /** 正文内置摘要（标签直提）配置 */
+  inlineSummary: InlineSummarySettings;
   /**
    * 仅摘要模式。继续分析、保存结构化状态,但不向主模型注入当前状态,
    * 也不再把物品/变量变动旁注写回正文。已有正文旁注不主动清理。
@@ -404,6 +422,12 @@ function defaults(): ApiSettings {
     assignments: { summary: '', resummary: '' },
     apiPresets: apiPresetsDefaults(),
     autoSummaryEnabled: true,
+    inlineSummary: {
+      enabled: false,
+      tagName: 'MemoryOS',
+      stripInClean: true,
+      hideInDisplay: false,
+    },
     summaryOnlyMode: false,
     injection: { sceneFocus: true, lifeDetails: true, protagonist: true, npcs: true, npcAffinity: true, items: true, scenes: true, knowledge: true },
     keepRecent: 3,
@@ -485,6 +509,14 @@ function normalize(raw: unknown): ApiSettings {
     items: typeof ri.items === 'boolean' ? ri.items : true,
     scenes: typeof ri.scenes === 'boolean' ? ri.scenes : true,
     knowledge: typeof ri.knowledge === 'boolean' ? ri.knowledge : true,
+  };
+  // 正文内置摘要:嵌套对象,逐字段兜底(老数据无此键时回退默认,关闭且默认标签 MemoryOS)
+  const ris = ((raw as Partial<ApiSettings>).inlineSummary ?? {}) as Partial<InlineSummarySettings>;
+  merged.inlineSummary = {
+    enabled: typeof ris.enabled === 'boolean' ? ris.enabled : d.inlineSummary.enabled,
+    tagName: typeof ris.tagName === 'string' ? (sanitizeTagName(ris.tagName) || d.inlineSummary.tagName) : d.inlineSummary.tagName,
+    stripInClean: typeof ris.stripInClean === 'boolean' ? ris.stripInClean : d.inlineSummary.stripInClean,
+    hideInDisplay: typeof ris.hideInDisplay === 'boolean' ? ris.hideInDisplay : d.inlineSummary.hideInDisplay,
   };
   // vector 同为嵌套对象(且内含子对象),逐层兜底,老数据缺字段时回退默认。
   // 注:旧结构曾有 vector.channels + {channel,model};扁平化后弃用,逐角色按 url/key/model 兜底,
@@ -663,6 +695,7 @@ function applyInto(target: ApiSettings, src: ApiSettings): void {
   target.assignments = src.assignments;
   target.apiPresets = src.apiPresets;
   target.autoSummaryEnabled = src.autoSummaryEnabled;
+  target.inlineSummary = src.inlineSummary;
   target.summaryOnlyMode = src.summaryOnlyMode;
   target.injection = src.injection;
   target.keepRecent = src.keepRecent;

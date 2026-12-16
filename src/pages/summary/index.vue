@@ -5,6 +5,7 @@ import ModalMask from '@/components/ModalMask.vue';
 import { addSummary, appendOpToLatestLeaf, deleteLeafAt, deleteSummary, deleteSummarySubtrees, editLeafAt, editPlan, editSummary, invalidateSummaryAncestors } from '@/memory/apply';
 import { apiSettings } from '@/api/settings';
 import { batchBackfill, batchState, cancelBatchBackfill, engineState, floorBackfillState, isAiFloor, resummarizeNow, summarizeFloor, summarizeSelected, syncHiddenNow } from '@/memory/engine';
+import { normalizeInlineSummaryTag } from '@/memory/inlineSummary';
 import { estimateInjectionTokenBreakdown, refreshInjection, selectViewNodes, type ViewNode } from '@/memory/inject';
 import { compactTimeLabel, formatRange, splitTimeLabel } from '@/memory/timeTag';
 import { relativeTimeLabel, weekdayLabel } from '@/memory/timeRel';
@@ -213,6 +214,10 @@ function clearFocus() {
 /* ============ 未摘要楼层 ============
  * derivedMeta.pendingFloors = AI 楼且无有效叶子,由旧到新;此处倒序展示(新楼在前)。 */
 const pendingFloors = computed(() => [...derivedMeta.pendingFloors].sort((a, b) => b - a));
+const inlineTagFloorSet = computed(() => new Set(derivedMeta.inlineTagFloors));
+const pendingInlineCount = computed(() => (apiSettings.inlineSummary.enabled ? derivedMeta.inlineTagFloors.length : 0));
+const pendingApiCount = computed(() => Math.max(0, pendingFloors.value.length - pendingInlineCount.value));
+const activeInlineTag = computed(() => normalizeInlineSummaryTag(apiSettings.inlineSummary.tagName));
 const summarizingFloor = computed<number | null>(() => {
   // derivedMeta.rev 让切聊天后的 computed 重新核对当前 chatId。
   void derivedMeta.rev;
@@ -1062,15 +1067,31 @@ provide(SUMMARY_CTX, {
           v-for="f in pendingFloors"
           :key="f"
           class="bbs-pending-chip"
+          :class="{ 'is-inline': apiSettings.inlineSummary.enabled && inlineTagFloorSet.has(f) }"
           type="button"
           :disabled="engineState.running || summarizingFloor !== null || batchState.running"
-          :title="`对楼层 #${f} 生成摘要`"
+          :title="
+            apiSettings.inlineSummary.enabled && inlineTagFloorSet.has(f)
+              ? `从楼层 #${f} 正文 <${activeInlineTag}> 直接读取摘要（免 API）`
+              : `对楼层 #${f} 生成摘要`
+          "
           @click="summarizeOne(f)"
         >
           <span v-if="summarizingFloor === f" class="bbs-pending-spin"></span>
-          <template v-else>#{{ f }}</template>
+          <template v-else>
+            <span
+              v-if="apiSettings.inlineSummary.enabled && inlineTagFloorSet.has(f)"
+              class="bbs-pending-inline-dot"
+              aria-hidden="true"
+            ></span>
+            #{{ f }}
+          </template>
         </button>
       </div>
+      <p v-if="apiSettings.inlineSummary.enabled && pendingInlineCount > 0" class="bbs-pending-inline-note">
+        <span class="bbs-pending-inline-dot" aria-hidden="true"></span>
+        带圆点楼层已检测到正文 <code>&lt;{{ activeInlineTag }}&gt;</code>（{{ pendingInlineCount }} 楼可直接本地读取，{{ pendingApiCount }} 楼走 API）
+      </p>
     </div>
 
     <!-- 批量补摘确认弹窗 -->
@@ -1080,8 +1101,18 @@ provide(SUMMARY_CTX, {
       confirmText="开始"
       @confirm="runBatchBackfill"
     >
-      共 {{ pendingFloors.length }} 个未摘楼层,将按内容量分批、逐批串行补摘(比逐楼省 token、更快)。
-      过程中可随时取消(会在当前这批完成后停下)。继续?
+      <template v-if="apiSettings.inlineSummary.enabled && pendingInlineCount > 0">
+        <template v-if="pendingApiCount === 0">
+          共 {{ pendingFloors.length }} 个未摘楼层，均已检测到正文 &lt;{{ activeInlineTag }}&gt; 标签，将全部直接本地读取（不消耗 API）。继续?
+        </template>
+        <template v-else>
+          共 {{ pendingFloors.length }} 个未摘楼层：其中 {{ pendingInlineCount }} 楼可直接从正文 &lt;{{ activeInlineTag }}&gt; 读取（免 API），其余 {{ pendingApiCount }} 楼将按内容量分批调用 API 补摘。过程中可随时取消。继续?
+        </template>
+      </template>
+      <template v-else>
+        共 {{ pendingFloors.length }} 个未摘楼层,将按内容量分批、逐批串行补摘(比逐楼省 token、更快)。
+        过程中可随时取消(会在当前这批完成后停下)。继续?
+      </template>
     </ConfirmDialog>
 
     <!-- 当前状态 -->
@@ -1801,6 +1832,7 @@ provide(SUMMARY_CTX, {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 5px;
   min-width: 40px;
   height: 28px;
   padding: 0 9px;
@@ -1814,9 +1846,32 @@ provide(SUMMARY_CTX, {
   cursor: pointer;
   transition: color 0.15s, background 0.15s;
 }
+.bbs-pending-chip.is-inline {
+  background: var(--bbs-accent-soft);
+}
+.bbs-pending-inline-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--bbs-accent);
+  flex: 0 0 auto;
+}
 .bbs-pending-chip:hover:not(:disabled) {
   color: var(--bbs-accent-ink);
   background: var(--bbs-accent);
+}
+.bbs-pending-chip:hover:not(:disabled) .bbs-pending-inline-dot {
+  background: var(--bbs-accent-ink);
+}
+.bbs-pending-inline-note {
+  margin: 8px 0 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--bbs-ink-muted);
 }
 .bbs-pending-chip:disabled {
   opacity: 0.55;

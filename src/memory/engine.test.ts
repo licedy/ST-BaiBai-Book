@@ -572,3 +572,145 @@ describe.each(['automatic', 'manual'] as const)('compression audit output (%s)',
     expect(memory.summaries).toHaveLength(0);
   });
 });
+
+describe('inline summary native integration', () => {
+  const originalInline = { ...settings.apiSettings.inlineSummary };
+
+  beforeEach(() => {
+    settings.apiSettings.inlineSummary.enabled = true;
+    settings.apiSettings.inlineSummary.tagName = 'MemoryOS';
+    settings.apiSettings.inlineSummary.stripInClean = true;
+    settings.apiSettings.inlineSummary.hideInDisplay = false;
+  });
+
+  afterEach(() => {
+    Object.assign(settings.apiSettings.inlineSummary, originalInline);
+  });
+
+  it('extracts distinct summaries per floor with zero API calls even when no API is available', async () => {
+    vi.mocked(client.mainApiAvailable).mockReturnValue(false);
+    const chat = [
+      message(true, { mes: '去码头。' }),
+      message(false, {
+        mes: '第一楼正文。\n<MemoryOS>\n时间：2026/09/07 09:00 - 09:20\n地点：北码头\n摘要：第一楼的独立摘要。\n</MemoryOS>',
+      }),
+      message(true, { mes: '进仓库。' }),
+      message(false, {
+        mes: '第三楼正文。\n<MemoryOS>\n时间：2026/09/07 09:30 - 10:00\n地点：三号仓库\n摘要：第三楼的独立摘要。\n</MemoryOS>',
+      }),
+      message(true, { mes: '回旅馆。' }),
+      message(false, {
+        mes: '第五楼正文。\n<MemoryOS time="2026/09/07 10:30">第五楼的简写摘要。</MemoryOS>',
+      }),
+    ];
+    useChat(chat);
+
+    const res = await batchBackfill();
+
+    expect(res).toEqual({ done: 3, total: 3, cancelled: false });
+    expect(client.requestViaMainApi).not.toHaveBeenCalled();
+    expect(chat[1].extra?.bbs_leaf).toMatchObject({
+      text: '第一楼的独立摘要。',
+      timeStart: '2026/09/07 09:00',
+      timeEnd: '2026/09/07 09:20',
+    });
+    expect(chat[3].extra?.bbs_leaf).toMatchObject({
+      text: '第三楼的独立摘要。',
+      timeStart: '2026/09/07 09:30',
+      timeEnd: '2026/09/07 10:00',
+    });
+    expect(chat[5].extra?.bbs_leaf).toMatchObject({
+      text: '第五楼的简写摘要。',
+      timeStart: '2026/09/07 10:30',
+      timeEnd: '2026/09/07 10:30',
+    });
+    expect(memory.state.location).toBe('三号仓库');
+  });
+
+  it('mixes local inline extraction and API fallback strictly in floor order during batchBackfill', async () => {
+    const chat = [
+      message(true, { mes: '第1轮输入' }),
+      message(false, {
+        mes: 'AI1正文\n<MemoryOS>\n时间：2026/09/07 08:00\n摘要：第一楼本地直提。\n</MemoryOS>',
+      }),
+      message(true, { mes: '第2轮输入' }),
+      message(false, { mes: 'AI2正文没有标签，应自动回退 API。' }),
+      message(true, { mes: '第3轮输入' }),
+      message(false, {
+        mes: 'AI3正文\n<MemoryOS>\n时间：2026/09/07 11:00\n摘要：第三楼本地直提。\n</MemoryOS>',
+      }),
+    ];
+    useChat(chat);
+    vi.mocked(client.requestViaMainApi).mockResolvedValue(
+      JSON.stringify({
+        floors: [{ summary: '第二楼 API 补全。', timeStart: '2026/09/07 09:00', timeEnd: '2026/09/07 09:30' }],
+      }),
+    );
+
+    const res = await batchBackfill();
+
+    expect(res).toEqual({ done: 3, total: 3, cancelled: false });
+    expect(client.requestViaMainApi).toHaveBeenCalledOnce();
+    expect(chat[1].extra?.bbs_leaf?.text).toBe('第一楼本地直提。');
+    expect(chat[3].extra?.bbs_leaf?.text).toBe('第二楼 API 补全。');
+    expect(chat[5].extra?.bbs_leaf?.text).toBe('第三楼本地直提。');
+  });
+
+  it('auto-fills leading contiguous inline holes in handleGenerationIntercept and stops at untagged hole', async () => {
+    // 场景 A：前两个缺口都有正文标签 → 自动本地直提，不拦截生成
+    const allTaggedChat = [
+      message(true, { mes: 'u1' }),
+      message(false, { mes: 'a1\n<MemoryOS>时间：2026/09/07 08:00\n摘要：楼1直提。</MemoryOS>' }),
+      message(true, { mes: 'u2' }),
+      message(false, { mes: 'a2\n<MemoryOS>时间：2026/09/07 09:00\n摘要：楼3直提。</MemoryOS>' }),
+      message(true, { mes: 'u3' }),
+      message(false, { mes: 'a3 最新楼' }),
+      message(true, { mes: 'u4' }),
+    ];
+    useChat(allTaggedChat);
+    const abortA = vi.fn();
+
+    expect(await handleGenerationIntercept('normal', abortA)).toBe(false);
+    expect(abortA).not.toHaveBeenCalled();
+    expect(allTaggedChat[1].extra?.bbs_leaf?.text).toBe('楼1直提。');
+    expect(allTaggedChat[3].extra?.bbs_leaf?.text).toBe('楼3直提。');
+
+    // 等后台对楼 5 的摘要结束，避免干扰下一个场景
+    await currentSummaryPromise();
+
+    // 场景 B：#1 有标签、#3 无标签、#5 有标签、#7 为末楼 → 直提 #1 后必须在 #3 停下（不跳楼直提 #5），触发积压拦截
+    const mixedChat = [
+      message(true, { mes: 'u1' }),
+      message(false, { mes: 'a1\n<MemoryOS>摘要：楼1直提。</MemoryOS>' }),
+      message(true, { mes: 'u2' }),
+      message(false, { mes: 'a2 无标签' }),
+      message(true, { mes: 'u3' }),
+      message(false, { mes: 'a3\n<MemoryOS>摘要：楼5直提。</MemoryOS>' }),
+      message(true, { mes: 'u4' }),
+      message(false, { mes: 'a4 末楼' }),
+      message(true, { mes: 'u5' }),
+    ];
+    useChat(mixedChat);
+    const abortB = vi.fn();
+
+    expect(await handleGenerationIntercept('normal', abortB)).toBe(true);
+    expect(abortB).toHaveBeenCalledWith(true);
+    expect(mixedChat[1].extra?.bbs_leaf?.text).toBe('楼1直提。');
+    expect(mixedChat[3].extra?.bbs_leaf).toBeUndefined();
+    expect(mixedChat[5].extra?.bbs_leaf).toBeUndefined();
+  });
+
+  it('falls back completely to API when inlineSummary.enabled is false', async () => {
+    settings.apiSettings.inlineSummary.enabled = false;
+    const chat = [
+      message(false, { mes: '正文\n<MemoryOS>摘要：关闭开关时不该被读取。</MemoryOS>' }),
+    ];
+    useChat(chat);
+
+    await summarizeFloor(0);
+
+    expect(client.requestViaMainApi).toHaveBeenCalledOnce();
+    expect(chat[0].extra?.bbs_leaf?.text).toBe(summary.summary);
+  });
+});
+

@@ -21,8 +21,10 @@ import { NPC_AFFINITY_FIELDS, affinityLevelFromInput, fmtNpcAffinity } from '@/m
 import ConfirmDialog from '@/components/ConfirmDialog.vue';
 import { getContext, type STMessage } from '@/st/context';
 import { toast } from '@/st/toast';
+import { apiSettings } from '@/api/settings';
 import { getLeaf, leafValid, deleteLeafAt, editLeafFull, planContentById, describeVarOp } from '@/memory/apply';
 import { engineState, floorBackfillState, regenerateFloor, setFloorOmit, summarizeFloor } from '@/memory/engine';
+import { hasInlineSummary, normalizeInlineSummaryTag } from '@/memory/inlineSummary';
 import { derivedMeta } from '@/memory/store';
 import { ui } from '@/state/ui';
 import type { LeafExtra, StoredDelta, ItemDelta, NpcDelta, ProtagonistDelta, ConditionPatch, VarOp, JsonValue } from '@/memory/types';
@@ -71,10 +73,22 @@ const summarizingHere = computed(() => {
     && floorBackfillState.floor === props.floor
     && floorBackfillState.chatId === chatId;
 });
+const hasInlineTag = computed(() => {
+  void props.sig.tick;
+  void derivedMeta.rev;
+  if (!apiSettings.inlineSummary.enabled) return false;
+  return hasInlineSummary(msg.value?.mes ?? '', apiSettings.inlineSummary.tagName);
+});
 const summaryActionDisabled = computed(() => busy.value || engineState.running || omit.value);
 const summaryActionTitle = computed(() => {
   if (omit.value) return '番外楼不参与摘要,请先取消番外';
   if (summarizingHere.value) return `正在生成楼层 #${props.floor} 的摘要`;
+  if (hasInlineTag.value) {
+    const tag = normalizeInlineSummaryTag(apiSettings.inlineSummary.tagName);
+    return valid.value
+      ? `从正文 <${tag}> 重新读取楼层 #${props.floor} 的摘要`
+      : `从正文 <${tag}> 直接读取楼层 #${props.floor} 的摘要（免 API）`;
+  }
   return valid.value ? `重新生成楼层 #${props.floor} 的摘要` : `生成楼层 #${props.floor} 的摘要`;
 });
 

@@ -18,7 +18,8 @@ import { extractJsonObject } from './json';
 import { clearInjection, refreshInjection, renderHistoryNodes, selectHistoryNodesBefore } from './inject';
 import { buildBatchSummaryPrompt, buildBatchThinking, buildCharCardSystem, buildPersonaSystem, buildResummaryPrompt, buildSummaryPrompt, buildSummaryThinking, buildWorldInfoSystem, fmtItemLogInline, JAILBREAK_PROMPT, PRESET_TASK_FINAL, PRESET_TASK_SWITCH, RESUMMARY_THINKING_CHECKLIST, selectRecentResolvedPlans } from './prompts';
 import { resolvePresetSelection } from './presetMode';
-import { clampToTimeTags, cleanBody, parseTimeRange, syncTimeTagRegex, writeItemLogTag, writeVarLogTag } from './timeTag';
+import { buildInlineSummaryDelta, extractInlineSummary, hasInlineSummary } from './inlineSummary';
+import { clampToTimeTags, cleanBody, parseTimeRange, syncInlineSummaryHideRegex, syncTimeTagRegex, writeItemLogTag, writeVarLogTag } from './timeTag';
 import { renderSourceHints, type SourceExcerpt } from './sourceHints';
 import { memory, recomputeDerived, scheduleLeafFlush } from './store';
 import type { LeafExtra, SummaryDelta } from './types';
@@ -593,6 +594,10 @@ export async function handleGenerationIntercept(
   }
 
   let holes = holesExceptLast(chat);
+  if (hasLeadingInlineHole(chat, holes)) {
+    await fillLeadingInlineHoles(chat, holes);
+    holes = holesExceptLast(chat);
+  }
   if (holes.length < 1) {
     // 确保最新稳定 AI 楼已进入后台摘要;只有聊天末尾实际是 AI 时才跳过正在改写的末楼。
     // 通常事件监听器已经启动了它,busy 守卫会自动去重;这里是时序兜底。
@@ -793,7 +798,13 @@ export async function maybeSummarizePrevAi(
   if (!ctx) return;
   if (chat.length === 0) return;
 
-  const holes = holesExceptLast(chat);
+  let holes = holesExceptLast(chat);
+  // 仅当队首缺口确实带有有效正文摘要标签时才异步直提；
+  // 未命中时保持零 await 同步直达 runSummary，守住 GENERATION_STARTED 与拦截器之间的同步时序。
+  if (hasLeadingInlineHole(chat, holes)) {
+    await fillLeadingInlineHoles(chat, holes);
+    holes = holesExceptLast(chat);
+  }
   if (holes.length > 1) {
     console.log('[柏宝书] 多个摘要缺口,停止自动补摘,交由用户手动处理:', holes);
     return;
@@ -1182,6 +1193,84 @@ function applyLeafForFloor(
 }
 
 /**
+ * 尝试直接从目标 AI 楼正文提取内置摘要标签并落叶（0 API 消耗）。
+ * 严格只读取 `chat[aiFloor].mes` 单楼原文，绝不跨楼兜底。
+ * 未开启、无标签或标签内正文为空时返回 false，由调用方平滑回退至 API 摘要。
+ */
+function tryApplyInlineSummaryForFloor(
+  chat: STMessage[],
+  aiFloor: number,
+  options: Pick<RunSummaryOptions, 'replaceLeaf' | 'onRequestStart'> = {},
+): boolean {
+  if (!apiSettings.inlineSummary.enabled) return false;
+  const msg = chat[aiFloor];
+  if (!msg) return false;
+  const extracted = extractInlineSummary(msg.mes, apiSettings.inlineSummary.tagName);
+  if (!extracted) return false;
+
+  // 本地直提无需发起网络请求；若拦截器在等待启动屏障，立即放行。
+  options.onRequestStart?.();
+
+  const covered = options.replaceLeaf ? coveredBeforeFloor(chat, aiFloor) : coveredSet(chat);
+  const targets = floorTargets(chat, aiFloor, covered);
+  const stateBefore = deriveMemory(chat, targets[0]);
+  const delta = buildInlineSummaryDelta(extracted);
+
+  applyLeafForFloor(chat, aiFloor, delta, stateBefore, options.replaceLeaf);
+  engineState.lastRunAt = Date.now();
+
+  recomputeDerived();
+  refreshInjection();
+  scheduleLeafFlush();
+  scheduleVectorIndex();
+  return true;
+}
+
+/** 快速同步判断：当前缺口队首是否可直接从正文标签读取（无 await，不破坏拦截器同步时序）。 */
+function hasLeadingInlineHole(chat: STMessage[], holes: number[]): boolean {
+  if (!apiSettings.inlineSummary.enabled || busy || holes.length === 0) return false;
+  const first = holes[0];
+  return isAiFloor(chat[first]) && !leafValid(chat[first]) && hasInlineSummary(chat[first]?.mes ?? '', apiSettings.inlineSummary.tagName);
+}
+
+/**
+ * 顺序直提队首连续带有有效正文摘要标签的缺口楼层；
+ * 遇到第一个不含有效标签的楼层立即停止，严格保持时间线与派生重放顺序，绝不跳楼。
+ */
+async function fillLeadingInlineHoles(chat: STMessage[], holes: number[]): Promise<number> {
+  if (!hasLeadingInlineHole(chat, holes)) return 0;
+  const tag = apiSettings.inlineSummary.tagName;
+  const leading: number[] = [];
+  for (const f of holes) {
+    if (isAiFloor(chat[f]) && !leafValid(chat[f]) && hasInlineSummary(chat[f]?.mes ?? '', tag)) {
+      leading.push(f);
+    } else {
+      break;
+    }
+  }
+  if (leading.length === 0) return 0;
+
+  busy = true;
+  engineState.running = true;
+  engineState.lastError = '';
+  let filled = 0;
+  try {
+    // 全部本地落叶在首次 await 前同步完成，确保紧随其后的拦截器立刻看到最新覆盖状态。
+    for (const f of leading) {
+      if (tryApplyInlineSummaryForFloor(chat, f)) filled += 1;
+    }
+    if (filled > 0) await checkResummary();
+  } catch (e) {
+    engineState.lastError = e instanceof Error ? e.message : String(e);
+  } finally {
+    busy = false;
+    engineState.running = false;
+  }
+  if (filled > 0) await afterSummaryHideAndInject(chat);
+  return filled;
+}
+
+/**
  * 单楼摘要的「纯工作」部分:发请求 + 解析 + 落叶 + 刷新派生/注入。
  * **不管理 busy / 不做守卫 / 不触发 checkResummary**——由调用方(runSummaryInner 或批量回退)负责。
  * 失败(请求报错 / JSON 无效)直接抛出,调用方决定如何处理。
@@ -1197,6 +1286,7 @@ async function summarizeFloorWork(
   if (!chat[aiFloor]) {
     throw new Error(`摘要失败:楼层 #${aiFloor} 已不存在(可能在请求期间被删除)`);
   }
+  if (tryApplyInlineSummaryForFloor(chat, aiFloor, options)) return;
 
   const covered = options.replaceLeaf ? coveredBeforeFloor(chat, aiFloor) : coveredSet(chat);
   const targets = floorTargets(chat, aiFloor, covered);
@@ -1302,18 +1392,37 @@ async function summarizeFloorWork(
 async function runSummaryInner(aiFloor: number, options: RunSummaryOptions = {}): Promise<void> {
   if (!engineActiveHere()) { console.log('[柏宝书] runSummary 早退:插件总开关关闭或当前角色被排除'); return; }
   if (busy) { console.log('[柏宝书] runSummary 早退:busy'); return; }
-  const sender = resolveSender('summary');
-  if ('error' in sender) {
-    engineState.lastError = sender.error;
-    console.log('[柏宝书] runSummary 早退:', sender.error);
-    return;
-  }
   const ctx = getContext();
   if (!ctx) return;
   const chat = ctx.chat ?? [];
   if (!isAiFloor(chat[aiFloor])) { console.log('[柏宝书] runSummary 早退:非 AI 楼', aiFloor); return; }
   if (options.replaceLeaf && getLeaf(chat[aiFloor]) !== options.replaceLeaf) {
     engineState.lastError = `重新摘要失败:楼层 #${aiFloor} 的原摘要已发生变化`;
+    return;
+  }
+
+  // 优先尝试从目标楼正文标签直接读取摘要：0 API 请求，且无需配置副 API 或主 API 即可工作。
+  if (apiSettings.inlineSummary.enabled && hasInlineSummary(chat[aiFloor]?.mes ?? '', apiSettings.inlineSummary.tagName)) {
+    console.log('[柏宝书] runSummary 命中正文内置摘要标签,跳过 API 请求, floor =', aiFloor);
+    busy = true;
+    engineState.running = true;
+    engineState.lastError = '';
+    try {
+      const applied = tryApplyInlineSummaryForFloor(chat, aiFloor, options);
+      if (applied && options.checkResummary !== false) await checkResummary();
+    } catch (e) {
+      engineState.lastError = e instanceof Error ? e.message : String(e);
+    } finally {
+      busy = false;
+      engineState.running = false;
+    }
+    return;
+  }
+
+  const sender = resolveSender('summary');
+  if ('error' in sender) {
+    engineState.lastError = sender.error;
+    console.log('[柏宝书] runSummary 早退:', sender.error);
     return;
   }
   console.log('[柏宝书] runSummary 即将发请求,', sender.label);
@@ -1499,11 +1608,6 @@ async function summarizeBatchWork(
 export async function batchBackfill(opts: BatchBackfillOpts = {}): Promise<BatchBackfillResult> {
   if (!engineActiveHere()) return { done: 0, total: 0, cancelled: false };
   if (busy) return { done: 0, total: 0, cancelled: false };
-  const sender = resolveSender('summary');
-  if ('error' in sender) {
-    engineState.lastError = sender.error;
-    return { done: 0, total: 0, cancelled: false };
-  }
   const ctx = getContext();
   if (!ctx) return { done: 0, total: 0, cancelled: false };
   const chat = ctx.chat ?? [];
@@ -1517,8 +1621,42 @@ export async function batchBackfill(opts: BatchBackfillOpts = {}): Promise<Batch
     return { done: 0, total: 0, cancelled: false };
   }
 
-  const batches = planBatches(chat, floors, apiSettings.batchMaxChars, apiSettings.batchMaxFloors);
-  console.log('[柏宝书] 批量补摘:', total, '楼 →', batches.length, '批,', sender.label);
+  // 按楼层升序将待摘楼切分为连续的「正文直提段」与「API 批摘段」，严格保持由旧到新落叶顺序。
+  const useInline = apiSettings.inlineSummary.enabled;
+  const inlineTag = apiSettings.inlineSummary.tagName;
+  const segments: Array<{ kind: 'inline' | 'llm'; floors: number[] }> = [];
+  for (const f of floors) {
+    const kind: 'inline' | 'llm' = useInline && hasInlineSummary(chat[f]?.mes ?? '', inlineTag) ? 'inline' : 'llm';
+    const lastSeg = segments[segments.length - 1];
+    if (lastSeg && lastSeg.kind === kind) lastSeg.floors.push(f);
+    else segments.push({ kind, floors: [f] });
+  }
+
+  const needsLlm = segments.some(seg => seg.kind === 'llm');
+  const hasInlineSeg = segments.some(seg => seg.kind === 'inline');
+  let sender: Sender | null = null;
+  let llmSenderError = '';
+  if (needsLlm) {
+    const resolved = resolveSender('summary');
+    if ('error' in resolved) {
+      llmSenderError = resolved.error;
+      // 若全部需要 API 且无可用渠道，直接早退报错；若存在前置直提楼层，先顺序直提再在首个 API 段报错停下。
+      if (!hasInlineSeg) {
+        engineState.lastError = resolved.error;
+        return { done: 0, total: 0, cancelled: false };
+      }
+    } else {
+      sender = resolved;
+    }
+  }
+
+  console.log(
+    '[柏宝书] 批量补摘:',
+    total,
+    '楼 →',
+    segments.map(s => `${s.kind}:${s.floors.length}`).join(', '),
+    sender ? sender.label : '(仅正文直提)',
+  );
 
   busy = true;
   engineState.running = true;
@@ -1531,25 +1669,43 @@ export async function batchBackfill(opts: BatchBackfillOpts = {}): Promise<Batch
   let done = 0;
   let cancelled = false;
   try {
-    for (const block of batches) {
+    for (const seg of segments) {
       if (batchState.cancelRequested) { cancelled = true; break; }
-      try {
-        await summarizeBatchWork(chat, block, sender);
-      } catch (e) {
-        // 整块失败(已含重试)→ 回退:逐楼单独摘。单楼也可能失败(写 lastError),失败楼留作待摘,不中断后续。
-        console.log('[柏宝书] 批量块失败,回退逐楼:', e instanceof Error ? e.message : String(e));
-        for (const f of block) {
-          if (!isAiFloor(chat[f]) || leafValid(chat[f])) continue; // 已被填或非 AI 楼:跳过
-          try {
-            await summarizeFloorWork(chat, f, sender);
-          } catch (e2) {
-            engineState.lastError = e2 instanceof Error ? e2.message : String(e2);
+      if (seg.kind === 'inline') {
+        for (const f of seg.floors) {
+          if (batchState.cancelRequested) { cancelled = true; break; }
+          if (!isAiFloor(chat[f]) || leafValid(chat[f])) continue;
+          tryApplyInlineSummaryForFloor(chat, f);
+          done = floors.filter(x => leafValid(chat[x])).length;
+          batchState.done = done;
+        }
+        continue;
+      }
+      if (!sender) {
+        engineState.lastError = llmSenderError || '未指派副 API 渠道,且当前主 API 不可用';
+        break;
+      }
+      const batches = planBatches(chat, seg.floors, apiSettings.batchMaxChars, apiSettings.batchMaxFloors);
+      for (const block of batches) {
+        if (batchState.cancelRequested) { cancelled = true; break; }
+        try {
+          await summarizeBatchWork(chat, block, sender);
+        } catch (e) {
+          // 整块失败(已含重试)→ 回退:逐楼单独摘。单楼也可能失败(写 lastError),失败楼留作待摘,不中断后续。
+          console.log('[柏宝书] 批量块失败,回退逐楼:', e instanceof Error ? e.message : String(e));
+          for (const f of block) {
+            if (!isAiFloor(chat[f]) || leafValid(chat[f])) continue; // 已被填或非 AI 楼:跳过
+            try {
+              await summarizeFloorWork(chat, f, sender);
+            } catch (e2) {
+              engineState.lastError = e2 instanceof Error ? e2.message : String(e2);
+            }
           }
         }
+        // 本块产出的已落叶楼计入进度(只数确实落上叶子的,失败楼不计)
+        done = floors.filter(x => leafValid(chat[x])).length;
+        batchState.done = done;
       }
-      // 本块产出的已落叶楼计入进度(只数确实落上叶子的,失败楼不计)
-      done = floors.filter(f => leafValid(chat[f])).length;
-      batchState.done = done;
     }
     // 连锁触发总结(可能跨多层),失败写 lastError 不影响已落叶子
     await checkResummary();
@@ -2036,5 +2192,20 @@ export function bindEngine(): void {
   watch(
     () => apiSettings.summaryOnlyMode,
     () => refreshInjection(),
+  );
+
+  // 正文内置摘要配置变更:实时同步仅显示层隐藏正则、重算待摘楼层标记并刷新注入。
+  watch(
+    () => [
+      apiSettings.inlineSummary.enabled,
+      apiSettings.inlineSummary.tagName,
+      apiSettings.inlineSummary.stripInClean,
+      apiSettings.inlineSummary.hideInDisplay,
+    ],
+    () => {
+      syncInlineSummaryHideRegex();
+      recomputeDerived();
+      refreshInjection();
+    },
   );
 }

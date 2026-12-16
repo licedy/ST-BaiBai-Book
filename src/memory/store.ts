@@ -3,6 +3,7 @@ import { getContext, type STMessage } from '@/st/context';
 import { reactive } from 'vue';
 import { deriveMemory, getLeaf, leafValid } from './apply';
 import { isAiFloor, pendingAiFloors } from './engine';
+import { hasInlineSummary } from './inlineSummary';
 import { latestStoryTime } from './timeTag';
 import type { BaibaiMemory, LeafExtra, MemSummary, StoredDelta, VarTemplate, VarTier } from './types';
 import { createEmptyMemory, MEMORY_KEY, MEMORY_VERSION, normalizeTemplate } from './types';
@@ -30,10 +31,19 @@ export interface LeafView {
   active: boolean; // 所在消息已隐藏(is_system)
   stale: boolean; // 正文已变、尚未重摘
 }
-export const derivedMeta = reactive<{ hasLeaf: boolean; leaves: LeafView[]; pendingFloors: number[]; latestStoryTime: string; rev: number }>({
+export const derivedMeta = reactive<{
+  hasLeaf: boolean;
+  leaves: LeafView[];
+  pendingFloors: number[];
+  /** 待摘要楼层中，正文已包含有效内置摘要标签（可免 API 直接读取）的楼层列表 */
+  inlineTagFloors: number[];
+  latestStoryTime: string;
+  rev: number;
+}>({
   hasLeaf: false,
   leaves: [],
   pendingFloors: [],
+  inlineTagFloors: [],
   // 故事内最新时间:从正文标签实时读(不依赖是否已摘),供摘要页展示与相对时间参照
   latestStoryTime: '',
   // 递增版本号:每次 recomputeDerived 都 +1。chat 非 reactive,楼内面板等外部视图读它即可
@@ -103,7 +113,12 @@ export function recomputeDerived(): void {
   derivedMeta.hasLeaf = leaves.some(l => !l.stale);
   derivedMeta.latestStoryTime = latestStoryTime(chat);
   // 待摘要楼层(AI 楼且无有效叶子),供摘要页「未摘要楼层」列表逐楼补摘
-  derivedMeta.pendingFloors = chat ? pendingAiFloors(chat) : [];
+  const pending = chat ? pendingAiFloors(chat) : [];
+  derivedMeta.pendingFloors = pending;
+  derivedMeta.inlineTagFloors =
+    chat && apiSettings.inlineSummary.enabled
+      ? pending.filter(f => hasInlineSummary(chat[f]?.mes ?? '', apiSettings.inlineSummary.tagName))
+      : [];
   derivedMeta.rev++; // 通知外部视图(楼内面板)派生已刷新
 }
 

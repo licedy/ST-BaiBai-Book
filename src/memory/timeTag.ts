@@ -9,7 +9,7 @@
  * 标签**留在正文里**(发副 API、发主模型续写都带着),只用 ST 正则在「显示层」隐藏 —— 真删会让时间再次失同步。
  */
 
-import { apiSettings } from '@/api/settings';
+import { apiSettings, sanitizeTagName } from '@/api/settings';
 import { getContext, type STMessage } from '@/st/context';
 import { stripBaiBaiImageTags } from './imageTag';
 import type { LeafExtra } from './types';
@@ -146,6 +146,14 @@ function stripCustomTags(s: string): string {
   for (const tag of apiSettings.customStripTags) {
     if (!tag) continue;
     for (const re of blockStripRegexes(tag)) out = out.replace(re, '');
+  }
+  // 若开启正文内置摘要且开启「清洗时自动剔除」，在插件内部清洗链路中一并剥离该标签块；
+  // 仅影响向量召回/重写/API 摘要上下文，不改动聊天原文，也不影响正文直提读取原始 mes。
+  if (apiSettings.inlineSummary.enabled && apiSettings.inlineSummary.stripInClean) {
+    const inlineTag = sanitizeTagName(apiSettings.inlineSummary.tagName);
+    if (inlineTag && !apiSettings.customStripTags.includes(inlineTag)) {
+      for (const re of blockStripRegexes(inlineTag)) out = out.replace(re, '');
+    }
   }
   return out;
 }
@@ -481,6 +489,7 @@ export function readVarsTagText(mes: string): string | null {
 const HIDE_TIME_SCRIPT_ID = 'bbs-time-tag-hide';
 const HIDE_ITEMS_SCRIPT_ID = 'bbs-items-tag-hide';
 const HIDE_VARS_SCRIPT_ID = 'bbs-vars-tag-hide';
+const HIDE_INLINE_SUMMARY_SCRIPT_ID = 'bbs-inline-summary-tag-hide';
 // regex_placement(见 ST regex/engine.js):0=MD_DISPLAY 1=USER_INPUT 2=AI_OUTPUT
 const PLACEMENT_MD_DISPLAY = 0;
 const PLACEMENT_USER_INPUT = 1;
@@ -503,6 +512,13 @@ function hideItemsFindRegex(): string {
 function hideVarsFindRegex(): string {
   const vars = `(^|\\r?\\n)[ \\t]*<${VARS_TAG}\\b[^>]*>[ \\t]*\\r?\\n(?:[ \\t]*(?:设定|变更|新增|删除)\\s+[^\\r\\n]*(?:\\r?\\n))+[ \\t]*<\\/${VARS_TAG}>[ \\t]*(?=\\r?\\n|$)`;
   return `/${vars}/gi`;
+}
+
+/** 正文内置摘要标签仅显示层隐藏正则（tag 已由 sanitizeTagName 过滤危险字符与斜杠）。 */
+function hideInlineSummaryFindRegex(tag: string): string {
+  const blockLine = `(?:^|\\r?\\n)[ \\t]*<${tag}(?=[\\s>])[^>]*>[\\s\\S]*?<\\/${tag}>[ \\t]*(?=\\r?\\n|$)`;
+  const inlineBlock = `<${tag}(?=[\\s>])[^>]*>[\\s\\S]*?<\\/${tag}>`;
+  return `/${blockLine}|${inlineBlock}/gi`;
 }
 
 /**
@@ -574,6 +590,52 @@ export function removeHideRegex(): void {
 }
 
 /**
+ * 同步正文内置摘要标签的「仅显示层隐藏」正则（独立开关，默认关闭以免与用户已有美化正则冲突）。
+ * 幂等：开启且标签名合法时按固定 ID 写入/更新，否则移除该 ID；不触碰其它正则脚本。
+ */
+export function syncInlineSummaryHideRegex(): void {
+  const ctx = getContext();
+  const es = ctx?.extensionSettings as Record<string, unknown> | undefined;
+  if (!es) return;
+
+  const shouldEnable = apiSettings.inlineSummary.enabled && apiSettings.inlineSummary.hideInDisplay;
+  const tag = shouldEnable ? sanitizeTagName(apiSettings.inlineSummary.tagName) : '';
+
+  if (!tag) {
+    if (!Array.isArray(es.regex)) return;
+    const list = es.regex as Array<Record<string, unknown>>;
+    const next = list.filter(s => String(s?.id ?? '') !== HIDE_INLINE_SUMMARY_SCRIPT_ID);
+    if (next.length !== list.length) {
+      es.regex = next;
+      ctx?.saveSettingsDebounced?.();
+    }
+    return;
+  }
+
+  if (!Array.isArray(es.regex)) es.regex = [];
+  const list = es.regex as Array<Record<string, unknown>>;
+  const script = {
+    id: HIDE_INLINE_SUMMARY_SCRIPT_ID,
+    scriptName: `柏宝书 · 隐藏正文摘要标签 (<${tag}>)`,
+    findRegex: hideInlineSummaryFindRegex(tag),
+    replaceString: '',
+    trimStrings: [] as string[],
+    placement: [PLACEMENT_MD_DISPLAY, PLACEMENT_USER_INPUT, PLACEMENT_AI_OUTPUT],
+    disabled: false,
+    markdownOnly: true,
+    promptOnly: false,
+    runOnEdit: true,
+    substituteRegex: 0,
+    minDepth: null,
+    maxDepth: null,
+  };
+  const idx = list.findIndex(s => s?.id === HIDE_INLINE_SUMMARY_SCRIPT_ID);
+  if (idx >= 0) list[idx] = { ...list[idx], ...script };
+  else list.push(script);
+  ctx?.saveSettingsDebounced?.();
+}
+
+/**
  * 同步时间标签功能的副作用(开关变化或启动时调用):
  *  - 开:注册隐藏正则;关:移除。提示词注入由 inject.ts 的 refreshInjection 负责。
  * 跟随「自动摘要」开关(时间标签不再独立)。
@@ -581,4 +643,5 @@ export function removeHideRegex(): void {
 export function syncTimeTagRegex(): void {
   if (apiSettings.autoSummaryEnabled) ensureHideRegexRegistered();
   else removeHideRegex();
+  syncInlineSummaryHideRegex();
 }

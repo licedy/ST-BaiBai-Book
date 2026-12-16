@@ -18,6 +18,16 @@ import {
   SUMMARY_PROMPT,
   type PromptMacro,
 } from '@/memory/prompts';
+import {
+  buildInlineSummaryExample,
+  buildInlineSummaryPromptSnippet,
+  buildInlineSummaryShortExample,
+  DEFAULT_INLINE_SUMMARY_TAG,
+  extractInlineSummary,
+  normalizeInlineSummaryTag,
+  type InlineSummaryExtracted,
+} from '@/memory/inlineSummary';
+import { isAiFloor, pendingAiFloors } from '@/memory/engine';
 import { TIME_TAG_PROMPT } from '@/memory/timeTag';
 import { clearVectorIndex, syncVectorIndex } from '@/memory/vector';
 import { resetVectorStoreProbe, vectorBackendKind } from '@/memory/vector/store';
@@ -29,7 +39,7 @@ import { ui, THEMES, ORB_SHAPES, type NavPosition } from '@/state/ui';
 import { uploadOrbImage } from '@/st/upload';
 import { toast } from '@/st/toast';
 import { versionedAssetUrl } from '@/version';
-import { computed, nextTick, onMounted, ref } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 
 const navOptions: { value: NavPosition; label: string }[] = [
   { value: 'auto', label: '自动' },
@@ -782,13 +792,110 @@ const DATA_MACROS = [
   },
 ] as const;
 
-async function copyDataMacro(token: string) {
+async function copyTextWithFallback(text: string, okMsg: string, failMsg = '复制失败,请手动选择复制') {
   try {
-    await navigator.clipboard.writeText(token);
-    toast(`已复制 ${token}`, 'success');
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      toast(okMsg, 'success');
+      return;
+    }
   } catch {
-    toast('复制失败,请手动选择宏文本', 'error');
+    /* 移动端部分 WebView 不支持 navigator.clipboard,回退 execCommand */
   }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', 'true');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    if (ok) toast(okMsg, 'success');
+    else toast(failMsg, 'error');
+  } catch {
+    toast(failMsg, 'error');
+  }
+}
+
+/* —— 正文内置摘要（标签直提）：标签名编辑、教程弹窗与当前聊天即时检测 —— */
+const inlineTagDraft = ref(apiSettings.inlineSummary.tagName || DEFAULT_INLINE_SUMMARY_TAG);
+watch(
+  () => apiSettings.inlineSummary.tagName,
+  val => {
+    const norm = normalizeInlineSummaryTag(val);
+    if (inlineTagDraft.value !== norm) inlineTagDraft.value = norm;
+  },
+);
+const activeInlineTag = computed(() => normalizeInlineSummaryTag(inlineTagDraft.value || apiSettings.inlineSummary.tagName));
+
+function commitInlineTagName() {
+  const cleaned = normalizeInlineSummaryTag(inlineTagDraft.value);
+  inlineTagDraft.value = cleaned;
+  apiSettings.inlineSummary.tagName = cleaned;
+}
+
+const inlineHelpOpen = ref(false);
+const inlineExampleText = computed(() => buildInlineSummaryExample(activeInlineTag.value));
+const inlineShortExampleText = computed(() => buildInlineSummaryShortExample(activeInlineTag.value));
+const inlinePromptSnippetText = computed(() => buildInlineSummaryPromptSnippet(activeInlineTag.value));
+
+interface InlineScanResult {
+  hasChat: boolean;
+  tag: string;
+  totalAi: number;
+  matchedAi: number;
+  pendingTotal: number;
+  pendingMatched: number;
+  sample: { floor: number; parsed: InlineSummaryExtracted } | null;
+}
+const inlineScan = ref<InlineScanResult | null>(null);
+
+function scanCurrentChatInlineTags() {
+  commitInlineTagName();
+  const tag = activeInlineTag.value;
+  const ctx = getContext();
+  const chat = ctx?.getCurrentChatId?.() ? (ctx.chat ?? null) : null;
+  if (!chat) {
+    inlineScan.value = { hasChat: false, tag, totalAi: 0, matchedAi: 0, pendingTotal: 0, pendingMatched: 0, sample: null };
+    return;
+  }
+  const pendingSet = new Set(pendingAiFloors(chat));
+  let totalAi = 0;
+  let matchedAi = 0;
+  let pendingMatched = 0;
+  let sample: { floor: number; parsed: InlineSummaryExtracted } | null = null;
+  for (let i = 0; i < chat.length; i++) {
+    if (!isAiFloor(chat[i])) continue;
+    totalAi += 1;
+    const parsed = extractInlineSummary(chat[i]?.mes ?? '', tag);
+    if (parsed) {
+      matchedAi += 1;
+      if (pendingSet.has(i)) pendingMatched += 1;
+      // 保留最新一条命中的楼层作为预览样本，最贴近用户当前设定
+      sample = { floor: i, parsed };
+    }
+  }
+  inlineScan.value = {
+    hasChat: true,
+    tag,
+    totalAi,
+    matchedAi,
+    pendingTotal: pendingSet.size,
+    pendingMatched,
+    sample,
+  };
+}
+
+function openInlineHelp() {
+  commitInlineTagName();
+  inlineScan.value = null;
+  inlineHelpOpen.value = true;
+}
+
+async function copyDataMacro(token: string) {
+  await copyTextWithFallback(token, `已复制 ${token}`, '复制失败,请手动选择宏文本');
 }
 
 function exportPublicApiDocument() {
@@ -1040,6 +1147,71 @@ function exportPublicApiDocument() {
           <input v-model="apiSettings.autoSummaryEnabled" type="checkbox" class="bbs-checkbox" />
         </label>
         <p class="bbs-field-hint">开启后自动摘要并隐藏旧楼,同时启用正文时间标签(剧情时间锚点)与积压拦截(漏摘时拦截发送、提示补摘)。</p>
+
+        <hr class="bbs-rule" />
+
+        <!-- 正文内置摘要（标签直提）：原生融入摘要流程，读不到自动回退 API -->
+        <div class="bbs-switch-row">
+          <span class="bbs-label-with-help">
+            <label class="bbs-field-label" for="bbs-inline-summary-toggle">优先从正文标签读取摘要</label>
+            <button
+              class="bbs-help-btn"
+              type="button"
+              title="查看正文内置摘要格式与使用教程"
+              aria-label="查看正文内置摘要格式与使用教程"
+              @click="openInlineHelp"
+            >
+              <Icon name="help" />
+            </button>
+          </span>
+          <input
+            id="bbs-inline-summary-toggle"
+            v-model="apiSettings.inlineSummary.enabled"
+            type="checkbox"
+            class="bbs-checkbox"
+          />
+        </div>
+        <p class="bbs-field-hint">
+          当目标 AI 楼正文中包含指定标签时，直接本地读取摘要（不消耗 API）；未检测到或内容为空时自动回退至摘要 API 补全。点右侧问号查看格式规范与测试检测。
+        </p>
+
+        <div v-if="apiSettings.inlineSummary.enabled" class="bbs-inline-panel">
+          <div class="bbs-inline-tag-row">
+            <span class="bbs-field-label">摘要标签名</span>
+            <div class="bbs-inline-tag-ctrl">
+              <input
+                v-model="inlineTagDraft"
+                class="bbs-input bbs-inline-tag-input"
+                type="text"
+                placeholder="MemoryOS"
+                spellcheck="false"
+                @blur="commitInlineTagName"
+                @keydown.enter.prevent="commitInlineTagName"
+              />
+              <code class="bbs-inline-tag-preview">&lt;{{ activeInlineTag }}&gt;…&lt;/{{ activeInlineTag }}&gt;</code>
+            </div>
+          </div>
+          <p class="bbs-field-hint">只填标签名本身（不含尖括号），支持英文、数字、下划线或中文，匹配不区分大小写。</p>
+
+          <label class="bbs-switch-row">
+            <span class="bbs-field-label">清洗正文时自动剔除该标签</span>
+            <input v-model="apiSettings.inlineSummary.stripInClean" type="checkbox" class="bbs-checkbox" />
+          </label>
+          <p class="bbs-field-hint">
+            推荐开启。仅在插件内部整理正文时（向量召回、查询重写、API 摘要上下文）去掉该标签块，避免重复注入；<strong>不会修改聊天原文</strong>，也不影响正文直提。
+          </p>
+
+          <label class="bbs-switch-row">
+            <span class="bbs-field-label">在聊天显示中隐藏该标签</span>
+            <input v-model="apiSettings.inlineSummary.hideInDisplay" type="checkbox" class="bbs-checkbox" />
+          </label>
+          <p class="bbs-field-hint">
+            注册仅显示层正则在聊天窗口隐藏该标签（不改动发给主模型的正文）。若角色卡/预设已有折叠或美化正则处理该标签，请保持关闭以免冲突。
+          </p>
+        </div>
+
+        <hr class="bbs-rule" />
+
         <div class="bbs-num-row">
           <span class="bbs-field-label">字数档位</span>
           <BbsSelect v-model="apiSettings.verbosity" :options="VERBOSITY_OPTIONS" class="bbs-select-narrow" aria-label="字数档位" />
@@ -1764,6 +1936,115 @@ function exportPublicApiDocument() {
     >
       {{ migrateConfirmText }}
     </ConfirmDialog>
+
+    <!-- ===== 正文内置摘要教程与检测弹窗 ===== -->
+    <ModalMask :open="inlineHelpOpen" @close="inlineHelpOpen = false">
+      <div class="bbs-modal bbs-modal-wide" role="dialog" aria-modal="true" aria-label="正文内置摘要使用说明">
+        <header class="bbs-modal-head">
+          <span class="bbs-modal-title">正文内置摘要 · 格式与使用说明</span>
+          <button class="bbs-icon-mini" type="button" title="关闭" @click="inlineHelpOpen = false">
+            <Icon name="close" />
+          </button>
+        </header>
+
+        <div class="bbs-help-body">
+          <section class="bbs-help-sec">
+            <h4 class="bbs-help-title">1. 工作原理（直提 + 自动回退）</h4>
+            <p class="bbs-help-p">
+              开启后，无论是自动摘要、单楼补摘、楼内重摘还是批量补摘，插件都会<strong>严格只读取目标 AI 楼自身</strong>的正文：
+              若检测到有效的 <code>&lt;{{ activeInlineTag }}&gt;…&lt;/{{ activeInlineTag }}&gt;</code> 标签，则零消耗直接落叶（即使未配置副 API 也能运行）；
+              若该楼没有标签或摘要内容为空，则自动无缝回退到原有的摘要 API 补全，绝不会把其他楼层的摘要误填到本楼。
+            </p>
+          </section>
+
+          <section class="bbs-help-sec">
+            <div class="bbs-help-sec-head">
+              <h4 class="bbs-help-title">2. 支持的格式写法（当前标签：&lt;{{ activeInlineTag }}&gt;）</h4>
+              <button
+                class="bbs-btn bbs-btn-sm"
+                type="button"
+                @click="copyTextWithFallback(inlineExampleText, '已复制标准格式示例')"
+              >
+                <Icon name="copy" /> 复制示例
+              </button>
+            </div>
+            <pre class="bbs-help-code">{{ inlineExampleText }}</pre>
+            <p class="bbs-help-sub">也支持把时间写在标签属性里（简写形式）：</p>
+            <pre class="bbs-help-code">{{ inlineShortExampleText }}</pre>
+            <ul class="bbs-help-list">
+              <li><code>时间：</code> / <code>time="..."</code>、<code>地点：</code>、<code>摘要：</code> / <code>事件：</code> 前缀均为<strong>可选</strong>，标签内直接写摘要正文也可识别（同时支持中英文冒号）。</li>
+              <li>时间支持单点或起止范围（如 <code>2026/09/07 10:00 - 10:30</code> 或 <code>2026/09/07 10:00 ~ 2026/09/08 08:00</code>），右端省略日期时自动继承左端日期。</li>
+              <li>自动跳过 <code>&lt;think&gt;</code> / <code>&lt;thinking&gt;</code> 思维链内的内容；同一楼出现多个同名标签时，取最后一个摘要正文非空的块；标签名匹配不区分大小写。</li>
+            </ul>
+          </section>
+
+          <section class="bbs-help-sec">
+            <div class="bbs-help-sec-head">
+              <h4 class="bbs-help-title">3. 可直接加入主模型预设 / 世界书的提示词片段</h4>
+              <button
+                class="bbs-btn bbs-btn-sm"
+                type="button"
+                @click="copyTextWithFallback(inlinePromptSnippetText, '已复制主模型提示词片段')"
+              >
+                <Icon name="copy" /> 复制提示词
+              </button>
+            </div>
+            <pre class="bbs-help-code">{{ inlinePromptSnippetText }}</pre>
+          </section>
+
+          <section class="bbs-help-sec">
+            <h4 class="bbs-help-title">4. 与插件现有功能的配合</h4>
+            <ul class="bbs-help-list">
+              <li><strong>与时间标签共存</strong>：若正文已有 <code>&lt;bbs_start&gt;</code> / <code>&lt;bbs_end&gt;</code>，起止时间以时间标签为准，缺失端用内置摘要时间兜底。</li>
+              <li><strong>与多层总结、隐藏、向量记忆联动</strong>：直提生成的叶子与 API 摘要结构完全一致，自动参与旧楼隐藏、L1/L2 总结压缩与向量索引。</li>
+              <li><strong>与物品 / NPC / 变量台账</strong>：正文标签直提只写入摘要正文、时间与地点，不会向正文追加旁注；若某楼需要抽取结构化台账，请关闭本项或让该楼走 API 摘要。</li>
+              <li><strong>清洗与显示开关</strong>：「清洗正文时自动剔除」只作用于插件内部读取（向量/API 摘要上下文），不修改原消息；「聊天显示隐藏」默认关闭，若已有角色卡美化正则则无需开启。</li>
+            </ul>
+          </section>
+
+          <section class="bbs-help-sec bbs-help-scan">
+            <div class="bbs-help-sec-head">
+              <h4 class="bbs-help-title">5. 检测当前聊天</h4>
+              <button class="bbs-btn bbs-btn-primary bbs-btn-sm" type="button" @click="scanCurrentChatInlineTags">
+                <Icon name="search" /> 检测当前聊天
+              </button>
+            </div>
+            <p v-if="!inlineScan" class="bbs-help-p">点击右侧按钮，用当前标签名 <code>&lt;{{ activeInlineTag }}&gt;</code> 扫描本聊天的 AI 楼层，确认能否正确识别。</p>
+            <div v-else-if="!inlineScan.hasChat" class="bbs-help-scan-box">
+              当前未打开任何聊天窗口，请先进入一个聊天后再检测。
+            </div>
+            <div v-else class="bbs-help-scan-box">
+              <div class="bbs-help-scan-stats">
+                <span>AI 楼总计 <strong>{{ inlineScan.totalAi }}</strong></span>
+                <span>命中 <code>&lt;{{ inlineScan.tag }}&gt;</code>：<strong>{{ inlineScan.matchedAi }}</strong> 楼</span>
+                <span>待摘要中可直提：<strong>{{ inlineScan.pendingMatched }}</strong> / {{ inlineScan.pendingTotal }} 楼</span>
+              </div>
+              <div v-if="inlineScan.sample" class="bbs-help-scan-sample">
+                <div class="bbs-help-scan-sample-head">最近命中预览（楼层 #{{ inlineScan.sample.floor }}）</div>
+                <div v-if="inlineScan.sample.parsed.time" class="bbs-help-scan-kv">
+                  <span class="bbs-help-scan-k">时间</span>
+                  <span>{{ inlineScan.sample.parsed.time }}</span>
+                </div>
+                <div v-if="inlineScan.sample.parsed.location" class="bbs-help-scan-kv">
+                  <span class="bbs-help-scan-k">地点</span>
+                  <span>{{ inlineScan.sample.parsed.location }}</span>
+                </div>
+                <div class="bbs-help-scan-kv">
+                  <span class="bbs-help-scan-k">摘要</span>
+                  <span>{{ inlineScan.sample.parsed.text }}</span>
+                </div>
+              </div>
+              <p v-else class="bbs-help-p">未在当前聊天的 AI 楼层中检测到有效的 <code>&lt;{{ inlineScan.tag }}&gt;</code> 标签，请核对标签名或正文格式。</p>
+            </div>
+          </section>
+        </div>
+
+        <footer class="bbs-modal-foot">
+          <span class="bbs-modal-foot-spacer"></span>
+          <button class="bbs-btn bbs-btn-primary" type="button" @click="inlineHelpOpen = false">知道了</button>
+        </footer>
+      </div>
+    </ModalMask>
 
     <!-- ===== 渠道编辑弹窗 ===== -->
     <ModalMask :open="!!editingChannel" @close="closeChannel">
@@ -3262,6 +3543,174 @@ function exportPublicApiDocument() {
   color: var(--bbs-ink-muted);
 }
 
+/* —— 正文内置摘要（标签直提）控件与教程弹窗 —— */
+.bbs-label-with-help {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.bbs-help-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--bbs-ink-muted);
+  font-size: 16px;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: color var(--bbs-dur) var(--bbs-ease), background var(--bbs-dur) var(--bbs-ease);
+}
+.bbs-help-btn:hover {
+  color: var(--bbs-accent);
+  background: var(--bbs-accent-soft);
+}
+.bbs-help-btn:focus-visible {
+  outline: 2px solid var(--bbs-accent);
+  outline-offset: 2px;
+}
+.bbs-inline-panel {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--bbs-line);
+  border-radius: var(--bbs-radius);
+  background: var(--bbs-surface-2);
+}
+.bbs-inline-tag-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 4px 0 6px;
+}
+.bbs-inline-tag-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+}
+.bbs-inline-tag-input {
+  width: 148px;
+  max-width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+.bbs-inline-tag-preview {
+  padding: 3px 7px;
+  border-radius: var(--bbs-radius-sm);
+  background: var(--bbs-surface);
+  border: 1px solid var(--bbs-line);
+  color: var(--bbs-accent);
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  word-break: break-all;
+}
+.bbs-help-body {
+  max-height: 66vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-right: 2px;
+}
+.bbs-help-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.bbs-help-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.bbs-help-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--bbs-ink);
+}
+.bbs-help-p,
+.bbs-help-sub {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--bbs-ink-soft);
+}
+.bbs-help-code {
+  margin: 0;
+  padding: 9px 11px;
+  border: 1px solid var(--bbs-line);
+  border-radius: var(--bbs-radius-sm);
+  background: var(--bbs-surface-2);
+  color: var(--bbs-ink);
+  font-size: 12px;
+  line-height: 1.55;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+.bbs-help-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--bbs-ink-soft);
+}
+.bbs-help-scan-box {
+  padding: 10px 12px;
+  border: 1px solid var(--bbs-line);
+  border-radius: var(--bbs-radius-sm);
+  background: var(--bbs-surface-2);
+  font-size: 12px;
+  color: var(--bbs-ink-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bbs-help-scan-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  color: var(--bbs-ink);
+}
+.bbs-help-scan-sample {
+  padding-top: 8px;
+  border-top: 1px dashed var(--bbs-line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.bbs-help-scan-sample-head {
+  font-weight: 600;
+  color: var(--bbs-accent);
+}
+.bbs-help-scan-kv {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  line-height: 1.5;
+  word-break: break-word;
+}
+.bbs-help-scan-k {
+  flex: 0 0 auto;
+  color: var(--bbs-ink-muted);
+  font-weight: 600;
+}
+
 /* ============ 移动端:折叠区内部正文整体收一号,与窄屏标题节奏统一 ============ */
 @media (max-width: 640px) {
   /* 渠道参数四连:窄屏一行四个每个只剩几十 px,落成 2×2 */
@@ -3296,6 +3745,13 @@ function exportPublicApiDocument() {
   .bbs-data-export .bbs-btn {
     justify-content: center;
     width: 100%;
+  }
+  .bbs-inline-tag-ctrl {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .bbs-inline-tag-input {
+    flex: 1 1 120px;
   }
 }
 </style>
