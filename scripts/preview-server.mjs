@@ -4,421 +4,344 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /**
- * 轻量本地预览台（仅用于开发平台 3000 端口预览，与 SillyTavern / TauriTavern 扩展打包链路完全隔离）。
- * 直接加载已构建的 dist/index.js 与 dist/index.css，并注入最小化模拟的 SillyTavern 宿主上下文。
+ * 柏宝书纯静态网页发布台（仅用于在开发平台 3000 端口展示插件版本、产物状态与更新日志）。
+ * 完全不加载、不模拟、不运行任何插件或 SillyTavern 代码，与扩展打包链路彻底隔离。
  */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
 
-const MIME_TYPES = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.md': 'text/markdown; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.map': 'application/json; charset=utf-8',
-};
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
-function readVersion() {
+function readJsonSafe(filePath) {
   try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-    return String(pkg.version || '0.0.0');
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
   } catch {
-    return '0.0.0';
+    return null;
   }
 }
 
-function renderPreviewHtml() {
-  const version = readVersion();
-  const distExists = fs.existsSync(path.join(ROOT, 'dist', 'index.js'));
+function readFileStat(relPath) {
+  try {
+    const stat = fs.statSync(path.join(ROOT, relPath));
+    if (!stat.isFile()) return null;
+    const kb = (stat.size / 1024).toFixed(1);
+    const mtime = stat.mtime.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+    return { exists: true, sizeText: `${kb} KB`, mtime };
+  } catch {
+    return { exists: false, sizeText: '未生成', mtime: '-' };
+  }
+}
+
+function formatInlineMarkdown(raw) {
+  const escaped = escapeHtml(raw);
+  return escaped
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+}
+
+function renderChangelogHtml() {
+  try {
+    const md = fs.readFileSync(path.join(ROOT, 'CHANGELOG.md'), 'utf8');
+    const lines = md.split(/\r?\n/);
+    const out = [];
+    let inList = false;
+
+    const closeList = () => {
+      if (inList) {
+        out.push('</ul>');
+        inList = false;
+      }
+    };
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line === '---' || line.startsWith('# ')) {
+        closeList();
+        continue;
+      }
+      if (line.startsWith('## ')) {
+        closeList();
+        out.push(`<h3 class="cl-ver">${formatInlineMarkdown(line.slice(3))}</h3>`);
+      } else if (line.startsWith('### ')) {
+        closeList();
+        out.push(`<h4 class="cl-sec">${formatInlineMarkdown(line.slice(4))}</h4>`);
+      } else if (line.startsWith('- ')) {
+        if (!inList) {
+          out.push('<ul class="cl-list">');
+          inList = true;
+        }
+        out.push(`<li>${formatInlineMarkdown(line.slice(2))}</li>`);
+      }
+    }
+    closeList();
+    return out.join('\n') || '<p class="muted">暂无更新记录。</p>';
+  } catch {
+    return '<p class="muted">未找到 CHANGELOG.md。</p>';
+  }
+}
+
+function renderReleasePageHtml() {
+  const pkg = readJsonSafe(path.join(ROOT, 'package.json')) || {};
+  const manifest = readJsonSafe(path.join(ROOT, 'manifest.json')) || {};
+  const pkgVersion = String(pkg.version || '0.0.0');
+  const manifestVersion = String(manifest.version || '0.0.0');
+  const versionSynced = pkgVersion === manifestVersion;
+
+  const distJs = readFileStat('dist/index.js');
+  const distCss = readFileStat('dist/index.css');
+  const allReady = versionSynced && distJs.exists && distCss.exists;
+  const changelogHtml = renderChangelogHtml();
 
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>柏宝书 v${version} · 本地预览台</title>
+  <title>柏宝书 v${escapeHtml(pkgVersion)} · 插件发布台</title>
   <style>
     :root {
-      color-scheme: light dark;
-      font-family: 'PingFang SC', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+      --bg: #f6f3ec;
+      --surface: #fffdf9;
+      --surface-soft: #f0ebe0;
+      --ink: #241f1a;
+      --ink-muted: #6b6156;
+      --border: #e3dacb;
+      --accent: #9a6b2f;
+      --accent-soft: #f5ead6;
+      --ok: #2e6f4e;
+      --ok-soft: #e6f3ec;
+      --warn: #9c4a2d;
+      --warn-soft: #faeae4;
     }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #151412;
+        --surface: #1e1c19;
+        --surface-soft: #26231e;
+        --ink: #efe9df;
+        --ink-muted: #a69c8e;
+        --border: #332e27;
+        --accent: #d8a962;
+        --accent-soft: rgba(216, 169, 98, 0.14);
+        --ok: #6cc296;
+        --ok-soft: rgba(108, 194, 150, 0.14);
+        --warn: #e08666;
+        --warn-soft: rgba(224, 134, 102, 0.14);
+      }
+    }
+    * { box-sizing: border-box; }
     body {
       margin: 0;
-      min-height: 100vh;
-      background: #14171c;
-      color: #e6ebf2;
-      display: flex;
-      flex-direction: column;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
     }
-    .pv-bar {
+    .wrap {
+      max-width: 880px;
+      margin: 0 auto;
+      padding: 36px 20px 64px;
+    }
+    .hero {
+      padding: 28px 28px 24px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      margin-bottom: 20px;
+    }
+    .hero-top {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
       flex-wrap: wrap;
-      padding: 12px 18px;
-      background: #1c2129;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      margin-bottom: 10px;
     }
-    .pv-title {
+    .brand {
       display: flex;
-      align-items: center;
-      gap: 10px;
-      font-size: 14px;
-      font-weight: 600;
+      align-items: baseline;
+      gap: 12px;
+      flex-wrap: wrap;
     }
-    .pv-badge {
-      font-size: 11px;
-      padding: 2px 8px;
+    h1 {
+      margin: 0;
+      font-size: 26px;
+      letter-spacing: 0.02em;
+    }
+    .ver {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 3px 10px;
       border-radius: 999px;
-      background: rgba(212, 168, 83, 0.16);
-      color: #e6c278;
-      border: 1px solid rgba(212, 168, 83, 0.35);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
-    .pv-btn {
-      appearance: none;
-      border: 1px solid rgba(212, 168, 83, 0.5);
-      background: #c89b3c;
-      color: #14171c;
+    .status {
+      font-size: 12px;
       font-weight: 600;
-      font-size: 13px;
-      padding: 7px 14px;
-      border-radius: 8px;
-      cursor: pointer;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: ${allReady ? 'var(--ok-soft)' : 'var(--warn-soft)'};
+      color: ${allReady ? 'var(--ok)' : 'var(--warn)'};
     }
-    .pv-btn:hover {
-      filter: brightness(1.06);
+    .subtitle {
+      margin: 0;
+      color: var(--ink-muted);
+      font-size: 14px;
     }
-    .pv-main {
-      max-width: 820px;
-      width: 100%;
-      margin: 24px auto;
-      padding: 0 18px;
-      box-sizing: border-box;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+      gap: 12px;
+      margin-bottom: 20px;
     }
-    .pv-note {
-      padding: 12px 14px;
-      border-radius: 10px;
-      background: #1c2129;
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      font-size: 13px;
-      line-height: 1.6;
-      color: #b7c2d0;
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
     }
-    .pv-chat {
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-    .pv-msg {
-      padding: 12px 14px;
-      border-radius: 10px;
-      background: #1b2028;
-      border: 1px solid rgba(255, 255, 255, 0.06);
-      font-size: 13px;
-      line-height: 1.6;
-      white-space: pre-wrap;
-    }
-    .pv-msg-head {
+    .stat-label {
       font-size: 12px;
-      color: #8f9cad;
+      color: var(--ink-muted);
       margin-bottom: 6px;
-      display: flex;
-      justify-content: space-between;
     }
-    #pv-toast-host {
-      position: fixed;
-      right: 16px;
-      bottom: 16px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      z-index: 2147483640;
-      pointer-events: none;
+    .stat-val {
+      font-size: 15px;
+      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      word-break: break-all;
     }
-    .pv-toast {
-      padding: 9px 13px;
-      border-radius: 8px;
-      background: #232a35;
-      color: #eef3f9;
-      border: 1px solid rgba(255, 255, 255, 0.12);
+    .stat-sub {
+      margin-top: 4px;
       font-size: 12px;
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      color: var(--ink-muted);
     }
-    #extensionsMenu {
-      display: none;
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px 24px;
+      margin-bottom: 18px;
+    }
+    .card h2 {
+      margin: 0 0 14px;
+      font-size: 16px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .steps {
+      margin: 0;
+      padding-left: 20px;
+      font-size: 14px;
+    }
+    .steps li {
+      margin-bottom: 8px;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.9em;
+      background: var(--surface-soft);
+      padding: 1px 6px;
+      border-radius: 5px;
+    }
+    .cl-ver {
+      margin: 18px 0 8px;
+      font-size: 15px;
+      color: var(--accent);
+    }
+    .cl-ver:first-child { margin-top: 0; }
+    .cl-sec {
+      margin: 12px 0 6px;
+      font-size: 13px;
+      color: var(--ink-muted);
+    }
+    .cl-list {
+      margin: 0 0 10px;
+      padding-left: 20px;
+      font-size: 14px;
+    }
+    .cl-list li {
+      margin-bottom: 6px;
+    }
+    .muted {
+      color: var(--ink-muted);
+      font-size: 13px;
+    }
+    footer {
+      margin-top: 26px;
+      text-align: center;
+      font-size: 12px;
+      color: var(--ink-muted);
     }
   </style>
 </head>
 <body>
-  <header class="pv-bar">
-    <div class="pv-title">
-      <span>ST-BaiBai-Book · 柏宝书本地预览台</span>
-      <span class="pv-badge">v${version}</span>
-    </div>
-    <button id="pv-open-book" class="pv-btn" type="button">打开柏宝书界面</button>
-  </header>
+  <div class="wrap">
+    <header class="hero">
+      <div class="hero-top">
+        <div class="brand">
+          <h1>${escapeHtml(manifest.display_name || '柏宝书')} · 发布台</h1>
+          <span class="ver">v${escapeHtml(pkgVersion)}</span>
+        </div>
+        <span class="status">${allReady ? '构建产物已就绪' : '待构建或版本未同步'}</span>
+      </div>
+      <p class="subtitle">
+        SillyTavern / TauriTavern 原生前端记忆扩展（个人自用二次修改版）。本页仅用于展示发布版本、产物状态与更新记录，不加载也不运行插件代码。
+      </p>
+    </header>
 
-  <main class="pv-main">
-    <div class="pv-note">
-      此页面为开发环境的轻量 SillyTavern / TauriTavern 模拟宿主（仅用于界面预览，不参与正式插件打包）。已预置包含 <code>&lt;MemoryOS&gt;</code> 正文标签的模拟楼层，点击右上角按钮即可直接体验设置、正文内置摘要教程弹窗与「检测当前聊天」。
-    </div>
-    ${distExists ? '<div id="pv-chat-preview" class="pv-chat"></div>' : '<div class="pv-note">未找到 dist/index.js，请先运行 npm run build。</div>'}
-  </main>
+    <section class="grid">
+      <div class="stat-card">
+        <div class="stat-label">版本同步状态</div>
+        <div class="stat-val">${versionSynced ? `v${escapeHtml(pkgVersion)} 一致` : `${escapeHtml(pkgVersion)} ≠ ${escapeHtml(manifestVersion)}`}</div>
+        <div class="stat-sub">package.json ↔ manifest.json</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">扩展脚本产物</div>
+        <div class="stat-val">dist/index.js</div>
+        <div class="stat-sub">${distJs.exists ? `${escapeHtml(distJs.sizeText)} · ${escapeHtml(distJs.mtime)}` : '尚未生成，请执行 npm run build'}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">样式产物</div>
+        <div class="stat-val">dist/index.css</div>
+        <div class="stat-sub">${distCss.exists ? `${escapeHtml(distCss.sizeText)} · ${escapeHtml(distCss.mtime)}` : '尚未生成，请执行 npm run build'}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">扩展入口</div>
+        <div class="stat-val">${escapeHtml(manifest.js || 'dist/index.js')}</div>
+        <div class="stat-sub">最低客户端版本 ${escapeHtml(manifest.minimum_client_version || '-')}</div>
+      </div>
+    </section>
 
-  <div id="extensionsMenu"></div>
-  <div id="pv-toast-host"></div>
+    <section class="card">
+      <h2>安装与打包说明</h2>
+      <ol class="steps">
+        <li>本仓库为原生酒馆扩展，直接运行在 <strong>SillyTavern</strong> 与 <strong>TauriTavern</strong>（桌面端 / 移动端 WebView）中，而非独立网页应用。</li>
+        <li>修改 <code>src/</code> 源码后，执行 <code>npm test</code> 与 <code>npm run build</code>，即可同步更新 <code>manifest.json</code> 与 <code>dist/</code> 构建产物。</li>
+        <li>将本仓库推送至 GitHub 或直接放入酒馆扩展目录，刷新酒馆即可加载最新版本的 <code>dist/index.js</code>。</li>
+      </ol>
+    </section>
 
-  <script>
-    (function setupMockHost() {
-      // 1. 轻量 jQuery 垫片，仅覆盖扩展入口/菜单挂载所需的最小子集
-      function wrap(nodes) {
-        const list = Array.from(nodes || []).filter(Boolean);
-        const obj = {
-          length: list.length,
-          get: i => list[i],
-          on(ev, fn) {
-            list.forEach(el => el.addEventListener && el.addEventListener(ev, fn));
-            return obj;
-          },
-          off(ev, fn) {
-            list.forEach(el => el.removeEventListener && el.removeEventListener(ev, fn));
-            return obj;
-          },
-          append(child) {
-            const items = child && typeof child.length === 'number' && !child.nodeType
-              ? Array.from({ length: child.length }, (_, i) => child[i])
-              : [child];
-            list.forEach(parent => {
-              items.forEach(item => {
-                if (!item) return;
-                if (typeof item === 'string') parent.insertAdjacentHTML('beforeend', item);
-                else parent.appendChild(item);
-              });
-            });
-            return obj;
-          },
-          prepend(child) {
-            const items = child && typeof child.length === 'number' && !child.nodeType
-              ? Array.from({ length: child.length }, (_, i) => child[i])
-              : [child];
-            list.forEach(parent => {
-              items.forEach(item => {
-                if (!item) return;
-                if (typeof item === 'string') parent.insertAdjacentHTML('afterbegin', item);
-                else parent.insertBefore(item, parent.firstChild);
-              });
-            });
-            return obj;
-          },
-          hide() {
-            list.forEach(el => { if (el.style) el.style.display = 'none'; });
-            return obj;
-          },
-          show() {
-            list.forEach(el => { if (el.style) el.style.display = ''; });
-            return obj;
-          },
-          remove() {
-            list.forEach(el => el.remove && el.remove());
-            return obj;
-          },
-          empty() {
-            list.forEach(el => { el.innerHTML = ''; });
-            return obj;
-          },
-          find(sel) {
-            const found = [];
-            list.forEach(el => { if (el.querySelectorAll) found.push(...el.querySelectorAll(sel)); });
-            return wrap(found);
-          },
-          attr(k, v) {
-            if (v === undefined) return list[0] && list[0].getAttribute ? list[0].getAttribute(k) : undefined;
-            list.forEach(el => el.setAttribute && el.setAttribute(k, String(v)));
-            return obj;
-          },
-          addClass(c) {
-            list.forEach(el => el.classList && el.classList.add(...String(c).split(/\\s+/).filter(Boolean)));
-            return obj;
-          },
-          removeClass(c) {
-            list.forEach(el => el.classList && el.classList.remove(...String(c).split(/\\s+/).filter(Boolean)));
-            return obj;
-          },
-        };
-        list.forEach((el, i) => { obj[i] = el; });
-        return obj;
-      }
+    <section class="card">
+      <h2>最近更新日志（CHANGELOG）</h2>
+      ${changelogHtml}
+    </section>
 
-      function $(arg) {
-        if (typeof arg === 'function') {
-          if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', arg);
-          else setTimeout(arg, 0);
-          return;
-        }
-        if (typeof arg === 'string') {
-          const trimmed = arg.trim();
-          if (trimmed.startsWith('<')) {
-            const tpl = document.createElement('template');
-            tpl.innerHTML = trimmed;
-            return wrap(tpl.content.children);
-          }
-          return wrap(document.querySelectorAll(trimmed));
-        }
-        if (arg && (arg === window || arg === document || arg.nodeType)) return wrap([arg]);
-        return wrap([]);
-      }
-      window.$ = $;
-      window.jQuery = $;
-
-      // 2. 轻量 toastr 垫片
-      function showToast(msg) {
-        const host = document.getElementById('pv-toast-host');
-        if (!host) return;
-        const el = document.createElement('div');
-        el.className = 'pv-toast';
-        el.textContent = String(msg ?? '');
-        host.appendChild(el);
-        setTimeout(() => el.remove(), 2600);
-      }
-      window.toastr = {
-        info: showToast,
-        success: showToast,
-        warning: showToast,
-        error: showToast,
-      };
-
-      // 3. 轻量 SillyTavern 上下文垫片（含模拟楼层与 <MemoryOS> 示例）
-      const listeners = new Map();
-      const eventSource = {
-        on(ev, fn) {
-          if (!listeners.has(ev)) listeners.set(ev, new Set());
-          listeners.get(ev).add(fn);
-        },
-        off(ev, fn) {
-          listeners.get(ev)?.delete(fn);
-        },
-        emit(ev, ...args) {
-          listeners.get(ev)?.forEach(fn => { try { fn(...args); } catch {} });
-        },
-      };
-
-      const sampleChat = [
-        {
-          name: '主角',
-          is_user: true,
-          is_system: false,
-          mes: '我们去旧港区三号仓库查一下线索吧。',
-          extra: {},
-        },
-        {
-          name: '艾琳',
-          is_user: false,
-          is_system: false,
-          mes: '雨势渐小，码头石板泛着冷光。艾琳推开生锈的侧门，在货箱夹缝里翻出了一本受潮的航海日志。\n\n<MemoryOS>\n时间：2026/09/07 09:00 - 09:30\n地点：旧港区三号仓库\n摘要：两人在旧港区三号仓库找到一本受潮的航海日志，里面夹着一张指向城西钟楼的旧票根。\n</MemoryOS>',
-          extra: {},
-        },
-        {
-          name: '主角',
-          is_user: true,
-          is_system: false,
-          mes: '先把日志收好，我们回旅馆整理一下。',
-          extra: {},
-        },
-        {
-          name: '艾琳',
-          is_user: false,
-          is_system: false,
-          mes: '回到银锚旅馆后，艾琳把票根铺在桌灯下仔细核对编号，发现上面盖着三天前的夜间邮戳。\n\n<MemoryOS time="2026/09/07 10:00 - 10:20">两人回到银锚旅馆核对旧票根，确认其盖有三天前的夜间邮戳，决定午后前往城西钟楼。</MemoryOS>',
-          extra: {},
-        },
-        {
-          name: '主角',
-          is_user: true,
-          is_system: false,
-          mes: '这一楼没有内置标签，演示混合回退。',
-          extra: {},
-        },
-        {
-          name: '艾琳',
-          is_user: false,
-          is_system: false,
-          mes: '窗外传来钟声，艾琳收起笔记本望向街角，准备动身出发。（此楼故意不含摘要标签，用于演示未命中时自动回退 API。）',
-          extra: {},
-        },
-      ];
-
-      const mockContext = {
-        name1: '主角',
-        name2: '艾琳',
-        characterId: 0,
-        characters: [{ name: '艾琳', avatar: 'erin.png' }],
-        chat: sampleChat,
-        chatMetadata: {},
-        extensionSettings: { regex: [] },
-        eventSource,
-        eventTypes: {
-          USER_MESSAGE_RENDERED: 'user_message_rendered',
-          CHARACTER_MESSAGE_RENDERED: 'character_message_rendered',
-          GENERATION_STARTED: 'generation_started',
-          MESSAGE_SWIPED: 'message_swiped',
-          MESSAGE_EDITED: 'message_edited',
-          MESSAGE_DELETED: 'message_deleted',
-          CHAT_CHANGED: 'chat_changed',
-        },
-        getCurrentChatId: () => 'preview-sandbox-chat',
-        saveChat: async () => {},
-        saveMetadataDebounced: () => {},
-        saveSettingsDebounced: () => {},
-        setExtensionPrompt: () => {},
-        reloadCurrentChat: async () => {},
-      };
-
-      window.SillyTavern = { getContext: () => mockContext };
-
-      // 渲染简单聊天预览，便于直观对照楼层号
-      const chatBox = document.getElementById('pv-chat-preview');
-      if (chatBox) {
-        sampleChat.forEach((m, idx) => {
-          const card = document.createElement('div');
-          card.className = 'pv-msg';
-          card.innerHTML =
-            '<div class="pv-msg-head"><span>#' + idx + ' · ' + m.name + (m.is_user ? ' (用户)' : ' (AI)') + '</span></div>' +
-            '<div></div>';
-          card.lastElementChild.textContent = m.mes;
-          chatBox.appendChild(card);
-        });
-      }
-
-      // 绑定「打开柏宝书界面」按钮，并在扩展菜单挂载完成后自动打开一次
-      function openPluginUi() {
-        const btn = document.getElementById('bbs-menu-item');
-        if (btn) {
-          btn.click();
-          return true;
-        }
-        return false;
-      }
-      document.getElementById('pv-open-book')?.addEventListener('click', () => {
-        if (!openPluginUi()) showToast('柏宝书正在初始化，请稍候再试');
-      });
-      const autoOpenTimer = setInterval(() => {
-        if (openPluginUi()) clearInterval(autoOpenTimer);
-      }, 250);
-      setTimeout(() => clearInterval(autoOpenTimer), 6000);
-    })();
-  </script>
-  ${distExists ? `<script type="module" src="/dist/index.js?ver=${encodeURIComponent(version)}"></script>` : ''}
+    <footer>
+      原版插件作者：柏柏（上游仓库 baibai-git/ST-BaiBai-Book）· 本仓库为个人自用二次修改版
+    </footer>
+  </div>
 </body>
 </html>`;
 }
@@ -429,40 +352,32 @@ const server = http.createServer((req, res) => {
 
   if (pathname === '/' || pathname === '/index.html') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-    res.end(renderPreviewHtml());
+    res.end(renderReleasePageHtml());
     return;
   }
 
-  // 静默兜底模拟宿主的探测请求（例如版本检查或柏宝库探测），避免预览台报 404
-  if (pathname.startsWith('/api/')) {
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: false, preview: true }));
+  if (pathname === '/favicon.ico') {
+    res.writeHead(204);
+    res.end();
     return;
   }
 
-  const safePath = path.normalize(pathname).replace(/^(\.\.(\/|\\|$))+/, '');
-  const fullPath = path.join(ROOT, safePath);
-  if (!fullPath.startsWith(ROOT)) {
-    res.writeHead(403);
-    res.end('Forbidden');
-    return;
-  }
-
-  fs.stat(fullPath, (err, stats) => {
-    if (err || !stats.isFile()) {
+  if (pathname === '/manifest.json') {
+    try {
+      const content = fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8');
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(content);
+    } catch {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Not Found');
-      return;
     }
-    const ext = path.extname(fullPath).toLowerCase();
-    res.writeHead(200, {
-      'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-      'Cache-Control': 'no-store',
-    });
-    fs.createReadStream(fullPath).pipe(res);
-  });
+    return;
+  }
+
+  res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Not Found');
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`[柏宝书预览台] 已启动: http://${HOST}:${PORT}`);
+  console.log(`[柏宝书发布台] 已启动: http://${HOST}:${PORT}`);
 });
