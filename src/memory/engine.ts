@@ -470,14 +470,42 @@ function importedHistoryCovers(floor: number): boolean {
 }
 
 /**
+ * 是否为宿主（TauriTavern / SillyTavern）在 AI 尚未产出正文前插入的末尾生成占位楼（如 `mes: "..."`）。
+ *  - 必须位于聊天末尾（之后没有任何非番外消息），且尚未生成有效叶子；
+ *  - 若某楼真实回复就是 `...` 且后面已有玩家新消息，则不再位于末尾，不会被误判。
+ */
+function isTrailingGeneratingPlaceholder(chat: STMessage[], index: number): boolean {
+  const m = chat[index];
+  if (!m || m.is_user || m.extra?.bbs_omit) return false;
+  for (let i = chat.length - 1; i > index; i--) {
+    if (chat[i] && !chat[i].extra?.bbs_omit) return false;
+  }
+  if (leafValid(m)) return false;
+  const trimmed = typeof m.mes === 'string' ? m.mes.trim() : '';
+  return trimmed === '...' || trimmed === '…';
+}
+
+/** 当前聊天末尾是否挂着宿主刚插入的 `...` / `…` 生成占位楼。 */
+function hasTrailingGeneratingPlaceholder(chat: STMessage[]): boolean {
+  for (let i = chat.length - 1; i >= 0; i--) {
+    const m = chat[i];
+    if (!m || m.extra?.bbs_omit) continue;
+    return isTrailingGeneratingPlaceholder(chat, i);
+  }
+  return false;
+}
+
+/**
  * 找出"待摘要"的 AI 楼层:AI 楼且没有有效叶子(无叶 / 陈旧)。由旧到新。
- * 新消息、regenerate 新 swipe、编辑过的楼,都因 leafValid=false 自然落入。
+ * 新消息、regenerate 新 swipe、编辑过的楼,都因 leafValid=false 自然落入;
+ * 末尾尚未产出正文的 `...` 生成占位楼不计入待摘。
  */
 export function pendingAiFloors(chat: STMessage[]): number[] {
   const out: number[] = [];
   const imported = importedHistoryRanges();
   for (let i = 0; i < chat.length; i++) {
     if (floorInImportedRanges(i, imported)) continue;
+    if (isTrailingGeneratingPlaceholder(chat, i)) continue;
     if (isAiFloor(chat[i]) && !leafValid(chat[i])) out.push(i);
   }
   return out;
@@ -494,6 +522,7 @@ export function pendingAiFloors(chat: STMessage[]): number[] {
 export function holesExceptLast(chat: STMessage[]): number[] {
   let lastAi = -1;
   for (let i = chat.length - 1; i >= 0; i--) {
+    if (isTrailingGeneratingPlaceholder(chat, i)) continue;
     if (isAiFloor(chat[i])) { lastAi = i; break; }
   }
   if (lastAi < 0) return [];
@@ -501,14 +530,16 @@ export function holesExceptLast(chat: STMessage[]): number[] {
 }
 
 /**
- * regenerate/swipe 只有在聊天末尾实际是 AI 楼时才代表“正在改写末楼”。
- * 若末尾是用户楼(例如失败后恢复生成),前一条 AI 已稳定,不能因为 type 字符串而跳过。
+ * 判断生成前是否应跳过聊天末尾那条 AI 楼:
+ *  - 无论 normal/regenerate/swipe，若末尾已挂着宿主刚插的 `...` 生成占位楼，一律跳过，绝不把占位楼送去摘要；
+ *  - regenerate/swipe 只有在聊天末尾实际是 AI 楼时才代表“正在改写末楼”；若末尾是用户楼(如失败后恢复生成)，前一条 AI 已稳定，不能跳过。
  */
 function shouldSkipLastAiForGeneration(chat: STMessage[], type: string | undefined): boolean {
-  if (type !== 'regenerate' && type !== 'swipe') return false;
   for (let i = chat.length - 1; i >= 0; i--) {
     const message = chat[i];
     if (!message || message.extra?.bbs_omit) continue;
+    if (isTrailingGeneratingPlaceholder(chat, i)) return true;
+    if (type !== 'regenerate' && type !== 'swipe') return false;
     return isAiFloor(message);
   }
   return false;
@@ -527,6 +558,7 @@ function shouldSkipLastAiForGeneration(chat: STMessage[], type: string | undefin
 export function openingPendingFloor(chat: STMessage[]): number {
   let lastAi = -1;
   for (let i = chat.length - 1; i >= 0; i--) {
+    if (isTrailingGeneratingPlaceholder(chat, i)) continue;
     if (isAiFloor(chat[i])) { lastAi = i; break; }
   }
   if (lastAi < 0) return -1;
@@ -579,8 +611,10 @@ export async function handleGenerationIntercept(
   // 开场白特判(不拦,只等):开场白无时间标签、又还没摘时,先摘它建立时间锚点,再放行首次生成。
   // 否则主模型与开场白摘要会各自凭空编一个开场时间,导致正文与摘要时间对不上(用户实测)。
   // 摘完(或失败退化)即继续放行——开场白摘要失败不该挡住用户开始游戏。
-  // 正在翻页/重生成的末楼尚未定稿,即使是真开场白也不能摘旧页来建立锚点。
-  const opening = skipLastAi ? -1 : openingPendingFloor(chat);
+  // 正在翻页/重生成的末楼尚未定稿,即使是真开场白也不能摘旧页来建立锚点;
+  // 但若仅因 normal 发送时宿主先插了 "..." 占位楼导致 skipLastAi=true,开场白本身仍是已定稿楼层,仍应正常建立锚点。
+  const isRewritingLastAi = (type === 'regenerate' || type === 'swipe') && skipLastAi;
+  const opening = isRewritingLastAi ? -1 : openingPendingFloor(chat);
   if (opening >= 0) {
     const inflight = currentSummaryPromise();
     if (inflight) {
@@ -810,8 +844,9 @@ export async function maybeSummarizePrevAi(
     return;
   }
 
-  // 可摘范围上界:发消息=最后一条 AI;翻页/重生=之前那条 AI(末尾易变,排除)。
-  const ceiling = prevAiFloor(chat, skipLastAi);
+  // 可摘范围上界:发消息=最后一条已定稿 AI;翻页/重生或末尾存在宿主刚插的 `...` 生成占位楼时跳过末尾 AI。
+  const effectiveSkipLastAi = skipLastAi || hasTrailingGeneratingPlaceholder(chat);
+  const ceiling = prevAiFloor(chat, effectiveSkipLastAi);
   if (ceiling < 0) return;
 
   // 范围内最早的待摘 AI 楼(洞优先);没有则仅跑收尾(隐藏窗口可能变化)。

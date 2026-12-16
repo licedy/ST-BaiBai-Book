@@ -4,7 +4,7 @@ import * as settings from '@/api/settings';
 import * as context from '@/st/context';
 import type { STContext, STMessage } from '@/st/context';
 import * as notices from '@/st/toast';
-import { batchBackfill, checkResummary, currentSummaryPromise, handleGenerationIntercept, openingPendingFloor, planBatches, summarizeFloor, summarizeSelected } from './engine';
+import { batchBackfill, checkResummary, currentSummaryPromise, handleGenerationIntercept, maybeSummarizePrevAi, openingPendingFloor, pendingAiFloors, planBatches, summarizeFloor, summarizeSelected } from './engine';
 import { buildBatchThinking, buildResummaryPrompt, buildSummaryThinking, RESUMMARY_THINKING_CHECKLIST, SUMMARY_OUTPUT_PROTOCOL } from './prompts';
 
 /** 新提示词的成文顺序段落标记(替代旧 RULE_SUMMARY_COMPOSITION 常量)。 */
@@ -711,6 +711,44 @@ describe('inline summary native integration', () => {
 
     expect(client.requestViaMainApi).toHaveBeenCalledOnce();
     expect(chat[0].extra?.bbs_leaf?.text).toBe(summary.summary);
+  });
+
+  it('skips trailing "..." generating placeholder inserted by TauriTavern/ST so secondary API is not called', async () => {
+    const chat = [
+      message(false, {
+        mes: '开场白正文',
+        extra: { bbs_leaf: leaf() },
+      }),
+      message(true, { mes: '第1轮输入' }),
+      message(false, {
+        mes: '第2楼正文\n<MemoryOS>\n时间：2024/10/17 22:03\n摘要：第2楼本地直提摘要。\n</MemoryOS>',
+      }),
+      message(true, { mes: '第3轮新发送的消息' }),
+      // 模拟 TauriTavern 在 GENERATION_STARTED / 拦截器之前已先插入末尾 "..." 生成占位楼
+      message(false, { mes: '...' }),
+    ];
+    useChat(chat);
+
+    // 1. 待摘楼层不应包含末尾 "..." 占位楼
+    expect(pendingAiFloors(chat)).toEqual([2]);
+
+    // 2. USER_MESSAGE_RENDERED 触发 maybeSummarizePrevAi(false)：应仅直提 #2，零 API 请求，绝不摘 #4
+    await maybeSummarizePrevAi(false);
+    expect(chat[2].extra?.bbs_leaf?.text).toBe('第2楼本地直提摘要。');
+    expect(chat[4].extra?.bbs_leaf).toBeUndefined();
+    expect(client.requestViaMainApi).not.toHaveBeenCalled();
+
+    // 3. 随后 GENERATION_STARTED / 拦截器再次执行：#2 已摘、#4 仍是 "..." 占位楼 → 放行且零 API 请求
+    const abort = vi.fn();
+    expect(await handleGenerationIntercept('normal', abort)).toBe(false);
+    await currentSummaryPromise();
+    expect(abort).not.toHaveBeenCalled();
+    expect(chat[4].extra?.bbs_leaf).toBeUndefined();
+    expect(client.requestViaMainApi).not.toHaveBeenCalled();
+
+    // 4. 若后续历史楼层真实回复就是 "..." 且后面已有新用户消息（不再位于末尾），仍正常计入待摘
+    chat.push(message(true, { mes: '下一轮发言' }));
+    expect(pendingAiFloors(chat)).toEqual([4]);
   });
 });
 
