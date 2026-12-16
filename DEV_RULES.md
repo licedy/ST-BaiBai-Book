@@ -36,7 +36,7 @@
     npm test
     npm run build
     ```
-  - `npm run build` 会自动先执行 `prebuild`（`node scripts/sync-version.mjs`）再由 Vite 输出到 `dist/`。推送 GitHub 时，`dist/` 下的构建产物必须与源码变更一并提交。
+  - `npm run build` 会自动先执行 `prebuild`（`node scripts/sync-version.mjs`）再由 Vite 输出到 `dist/`。由于 AI Studio 平台推送 GitHub 时会默认跳过 `dist/`，本仓库已配置 `.github/workflows/build.yml`，每次推送源码到 GitHub 后由 GitHub Actions 自动执行 `npm run build` 并将最新 `dist/` 与 `manifest.json` 提交回仓库。
 
 ---
 
