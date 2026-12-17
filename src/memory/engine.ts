@@ -482,7 +482,7 @@ function isTrailingGeneratingPlaceholder(chat: STMessage[], index: number): bool
   }
   if (leafValid(m)) return false;
   const trimmed = typeof m.mes === 'string' ? m.mes.trim() : '';
-  return trimmed === '...' || trimmed === '…';
+  return /^(?:\.{3,}|…+|\.\s*\.\s*\.)$/.test(trimmed);
 }
 
 /** 当前聊天末尾是否挂着宿主刚插入的 `...` / `…` 生成占位楼。 */

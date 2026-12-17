@@ -4,6 +4,20 @@
 
 ---
 
+## [1.3.10] - 2026-12-17
+
+### 修复
+- **修复 `manifest.json` 未随 `1.3.9` 同步更新导致 GitHub 拉取后仍停留在 `1.3.8` 与 `dist/index.js` 的问题**（`manifest.json`、`package.json`、`scripts/preview-server.mjs`）：
+  - 根因：工作区中 `manifest.json` 仍停留在 `"version": "1.3.8"` 与 `"js": "dist/index.js?ver=1.3.8"`，导致即使 GitHub 显示已同步，酒馆拉取后实际仍加载旧版 `1.3.8` 代码（未生效 `1.3.9` 的占位楼跳过修复，从而继续误触发副 API 摘要）。
+  - 修复：直接同步更新 `manifest.json` 至 `"version": "1.3.10"` 与 `"js": "bundle/index.js?ver=1.3.10"`；`package.json` 的 `build` 脚本显式串联 `sync-version.mjs`；发布台（`scripts/preview-server.mjs`）版本一致性校验同步核对 `manifest.js` 入口路径。
+- **加固末尾生成占位楼与正文内置摘要闭合标签匹配**（`src/memory/engine.ts`、`src/memory/inlineSummary.ts`）：
+  - 末尾生成占位楼兼容 `...`、`……`、`. . .` 等省略号变体；正文内置摘要闭合标签兼容 `</MemoryOS >` 等尾随空格写法。
+
+### 测试
+- 扩展 `src/memory/engine.test.ts` 与 `src/memory/inlineSummary.test.ts` 回归测试，覆盖省略号占位变体与带空格闭合标签解析。
+
+---
+
 ## [1.3.9] - 2026-12-16
 
 ### 修复

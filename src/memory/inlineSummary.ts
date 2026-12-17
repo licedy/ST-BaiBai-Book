@@ -27,7 +27,7 @@ export function normalizeInlineSummaryTag(raw: string): string {
  */
 function buildInlineTagRegex(tag: string): RegExp {
   return new RegExp(
-    `<${tag}(?=[\\s>])((?:[^>"'/]|"[^"]*"|'[^']*')*)>([\\s\\S]*?)</${tag}>`,
+    `<${tag}(?=[\\s>])((?:[^>"'/]|"[^"]*"|'[^']*')*)>([\\s\\S]*?)</${tag}\\s*>`,
     'gi',
   );
 }

@@ -11581,7 +11581,7 @@ function normalizeInlineSummaryTag(raw) {
 }
 function buildInlineTagRegex(tag) {
   return new RegExp(
-    `<${tag}(?=[\\s>])((?:[^>"'/]|"[^"]*"|'[^']*')*)>([\\s\\S]*?)</${tag}>`,
+    `<${tag}(?=[\\s>])((?:[^>"'/]|"[^"]*"|'[^']*')*)>([\\s\\S]*?)</${tag}\\s*>`,
     "gi"
   );
 }
@@ -16334,7 +16334,7 @@ function isTrailingGeneratingPlaceholder(chat, index) {
   }
   if (leafValid(m)) return false;
   const trimmed = typeof m.mes === "string" ? m.mes.trim() : "";
-  return trimmed === "..." || trimmed === "…";
+  return /^(?:\.{3,}|…+|\.\s*\.\s*\.)$/.test(trimmed);
 }
 function hasTrailingGeneratingPlaceholder(chat) {
   for (let i = chat.length - 1; i >= 0; i--) {
@@ -17570,7 +17570,7 @@ function bindEngine() {
   );
 }
 
-const PLUGIN_VERSION = "1.3.9";
+const PLUGIN_VERSION = "1.3.10";
 function versionedAssetUrl(assetPath, baseUrl) {
   const url = new URL(assetPath, baseUrl);
   url.searchParams.set("ver", PLUGIN_VERSION);

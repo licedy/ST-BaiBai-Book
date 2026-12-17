@@ -94,8 +94,8 @@
 - 每次完成经用户确认的代码修改、功能迭代或 Bug 修复后，必须同步递增插件版本号（遵循语义化版本，常规修复递增补丁位，如 `1.3.7` → `1.3.8`）。
 - **需同步更新的文件链路**：
   1. 修改 `package.json` 中的 `"version"` 字段（版本号唯一真源）；
-  2. 运行 `npm run build`（自动触发 `node scripts/sync-version.mjs`），同步更新 `manifest.json` 中的 `"version"` 与 `"js": "bundle/index.js?ver=..."`，并将新版本通过 `vite.config.ts` 注入 `bundle/index.js`（即 `src/version.ts` 中的 `PLUGIN_VERSION`）；
-  3. 确认 `package.json`、`manifest.json` 与 `bundle/` 构建产物中的版本号三者完全一致。
+  2. 同步修改 `manifest.json` 中的 `"version"` 与 `"js": "bundle/index.js?ver=..."`（须通过文件编辑工具显式落盘，避免仅靠构建脚本改写导致平台同步漏推 `manifest.json`）；
+  3. 运行 `npm run build`（自动校验 `node scripts/sync-version.mjs`），并将新版本通过 `vite.config.ts` 注入 `bundle/index.js`（即 `src/version.ts` 中的 `PLUGIN_VERSION`），最后确认 `package.json`、`manifest.json` 与 `bundle/` 构建产物三者完全一致。
 
 ### 5.2 更新日志（`CHANGELOG.md`）维护
 - 每次完成确认后的改动，必须将本次更新记录**追加写入根目录 `CHANGELOG.md` 顶部**（按时间倒序），包含：**更新日期（YYYY-MM-DD）、版本号、具体改动条目**（区分新增/修复/适配等）。

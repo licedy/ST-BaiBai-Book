@@ -93,7 +93,9 @@ function renderReleasePageHtml() {
   const manifest = readJsonSafe(path.join(ROOT, 'manifest.json')) || {};
   const pkgVersion = String(pkg.version || '0.0.0');
   const manifestVersion = String(manifest.version || '0.0.0');
-  const versionSynced = pkgVersion === manifestVersion;
+  const expectedJs = `bundle/index.js?ver=${encodeURIComponent(pkgVersion)}`;
+  const entrySynced = String(manifest.js || '') === expectedJs;
+  const versionSynced = pkgVersion === manifestVersion && entrySynced;
 
   const distJs = readFileStat('bundle/index.js');
   const distCss = readFileStat('bundle/index.css');

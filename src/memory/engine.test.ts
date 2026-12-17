@@ -749,6 +749,12 @@ describe('inline summary native integration', () => {
     // 4. 若后续历史楼层真实回复就是 "..." 且后面已有新用户消息（不再位于末尾），仍正常计入待摘
     chat.push(message(true, { mes: '下一轮发言' }));
     expect(pendingAiFloors(chat)).toEqual([4]);
+
+    // 5. 多点省略号 / 空格省略号末尾占位同样跳过
+    chat.push(message(false, { mes: '……' }));
+    expect(pendingAiFloors(chat)).toEqual([4]);
+    chat[chat.length - 1].mes = '. . .';
+    expect(pendingAiFloors(chat)).toEqual([4]);
   });
 });
 

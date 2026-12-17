@@ -66,6 +66,11 @@ describe('inlineSummary parser', () => {
   it('does not confuse prefix-similar tag names and returns null when empty or missing', () => {
     expect(extractInlineSummary('<MemoryOSExtra>其他块</MemoryOSExtra>', 'MemoryOS')).toBeNull();
     expect(extractInlineSummary('<MemoryOS>时间：2026/09/07 10:00\n地点：大堂</MemoryOS>', 'MemoryOS')).toBeNull();
+    expect(extractInlineSummary('<MemoryOS>摘要：闭合标签含空格也能正常提取。</MemoryOS >', 'MemoryOS')).toEqual({
+      text: '闭合标签含空格也能正常提取。',
+      time: '',
+      location: '',
+    });
     expect(hasInlineSummary('普通正文没有任何摘要标签。', 'MemoryOS')).toBe(false);
     expect(normalizeInlineSummaryTag('</MemoryOS>')).toBe(DEFAULT_INLINE_SUMMARY_TAG);
     expect(normalizeInlineSummaryTag('   ')).toBe(DEFAULT_INLINE_SUMMARY_TAG);
