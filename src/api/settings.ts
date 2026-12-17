@@ -189,33 +189,6 @@ export interface InlineSummarySettings {
   hideInDisplay: boolean;
 }
 
-/** 推理格式化绑定匹配维度:model=按模型关键词(不区分大小写包含匹配),preset=按对话预设名(精确匹配)。 */
-export type ReasoningBindingMatchType = 'model' | 'preset';
-
-export interface ReasoningBindingRule {
-  id: string;
-  enabled: boolean;
-  matchType: ReasoningBindingMatchType;
-  /** model 维度为模型关键词/完整名;preset 维度为对话预设名 */
-  pattern: string;
-  /** 目标「推理内容格式化」方案名(如 Think XML / check_list) */
-  reasoningPreset: string;
-}
-
-/**
- * 推理内容格式化自动切换设置。
- * 按当前模型(优先)或当前对话预设,自动切换 ST「高级格式化 → 推理内容格式化」方案,
- * 不改动「添加到提示词 / 自动解析」等其余全局勾选框。
- */
-export interface ReasoningBindingSettings {
-  /** 总开关(默认关闭,不影响已有用户行为) */
-  enabled: boolean;
-  /** 自动切换成功时是否弹出轻提示(默认开启) */
-  showToast: boolean;
-  /** 绑定规则列表(匹配时模型规则优先于预设规则,同维度按顺序取首个命中) */
-  rules: ReasoningBindingRule[];
-}
-
 /**
  * 注入设置:各状态块是否注入**主模型**(生成正文的请求)。
  * 只影响 buildStateInjectionText;副 API 摘要始终看到全量状态、照常记录(防重复记录),不受此影响。
@@ -263,8 +236,6 @@ export interface ApiSettings {
   autoSummaryEnabled: boolean;
   /** 正文内置摘要（标签直提）配置 */
   inlineSummary: InlineSummarySettings;
-  /** 推理内容格式化自动切换配置 */
-  reasoningBinding: ReasoningBindingSettings;
   /**
    * 仅摘要模式。继续分析、保存结构化状态,但不向主模型注入当前状态,
    * 也不再把物品/变量变动旁注写回正文。已有正文旁注不主动清理。
@@ -457,11 +428,6 @@ function defaults(): ApiSettings {
       stripInClean: true,
       hideInDisplay: false,
     },
-    reasoningBinding: {
-      enabled: false,
-      showToast: true,
-      rules: [],
-    },
     summaryOnlyMode: false,
     injection: { sceneFocus: true, lifeDetails: true, protagonist: true, npcs: true, npcAffinity: true, items: true, scenes: true, knowledge: true },
     keepRecent: 3,
@@ -551,17 +517,6 @@ function normalize(raw: unknown): ApiSettings {
     tagName: typeof ris.tagName === 'string' ? (sanitizeTagName(ris.tagName) || d.inlineSummary.tagName) : d.inlineSummary.tagName,
     stripInClean: typeof ris.stripInClean === 'boolean' ? ris.stripInClean : d.inlineSummary.stripInClean,
     hideInDisplay: typeof ris.hideInDisplay === 'boolean' ? ris.hideInDisplay : d.inlineSummary.hideInDisplay,
-  };
-  // 推理格式化自动切换:嵌套对象,老数据缺失时默认关闭、规则为空
-  const rrb = ((raw as Partial<ApiSettings>).reasoningBinding ?? {}) as Partial<ReasoningBindingSettings>;
-  merged.reasoningBinding = {
-    enabled: typeof rrb.enabled === 'boolean' ? rrb.enabled : d.reasoningBinding.enabled,
-    showToast: typeof rrb.showToast === 'boolean' ? rrb.showToast : d.reasoningBinding.showToast,
-    rules: Array.isArray(rrb.rules)
-      ? rrb.rules
-          .map(normalizeReasoningBindingRule)
-          .filter((x): x is ReasoningBindingRule => x !== null)
-      : [],
   };
   // vector 同为嵌套对象(且内含子对象),逐层兜底,老数据缺字段时回退默认。
   // 注:旧结构曾有 vector.channels + {channel,model};扁平化后弃用,逐角色按 url/key/model 兜底,
@@ -707,39 +662,6 @@ function normalizeChannel(c: Partial<ApiChannel>): ApiChannel {
   };
 }
 
-let reasoningRuleSeq = 0;
-
-function normalizeReasoningBindingRule(raw: unknown): ReasoningBindingRule | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const r = raw as Partial<ReasoningBindingRule>;
-  const matchType: ReasoningBindingMatchType = r.matchType === 'preset' ? 'preset' : 'model';
-  const pattern = typeof r.pattern === 'string' ? r.pattern.trim() : '';
-  const reasoningPreset = typeof r.reasoningPreset === 'string' ? r.reasoningPreset.trim() : '';
-  if (!pattern && !reasoningPreset) return null;
-  return {
-    id: typeof r.id === 'string' && r.id.trim() ? r.id.trim() : `rb_${Date.now()}_${++reasoningRuleSeq}`,
-    enabled: typeof r.enabled === 'boolean' ? r.enabled : true,
-    matchType,
-    pattern,
-    reasoningPreset,
-  };
-}
-
-export function newReasoningBindingRule(
-  matchType: ReasoningBindingMatchType = 'model',
-  pattern = '',
-  reasoningPreset = '',
-): ReasoningBindingRule {
-  reasoningRuleSeq += 1;
-  return {
-    id: `rb_${Date.now()}_${reasoningRuleSeq}`,
-    enabled: true,
-    matchType,
-    pattern: pattern.trim(),
-    reasoningPreset: reasoningPreset.trim(),
-  };
-}
-
 // import 阶段 ST 往往尚未就绪,先以默认值建 reactive;真实值由 hydrateSettings 灌入。
 export const apiSettings = reactive<ApiSettings>(defaults());
 
@@ -774,7 +696,6 @@ function applyInto(target: ApiSettings, src: ApiSettings): void {
   target.apiPresets = src.apiPresets;
   target.autoSummaryEnabled = src.autoSummaryEnabled;
   target.inlineSummary = src.inlineSummary;
-  target.reasoningBinding = src.reasoningBinding;
   target.summaryOnlyMode = src.summaryOnlyMode;
   target.injection = src.injection;
   target.keepRecent = src.keepRecent;

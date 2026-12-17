@@ -147,16 +147,6 @@ export interface STContext {
   extensionPrompts?: Record<string, Record<string, unknown>>;
   /** 当前聊天补全设置(oai_settings);预设模式读 stream_openai 决定是否流式。 */
   chatCompletionSettings?: Record<string, unknown>;
-  /** 宿主高级设置对象(power_user,含 reasoning 推理格式化配置)。ST 稳定 API。 */
-  powerUserSettings?: Record<string, unknown>;
-  /** 获取预设管理器(无参=当前主 API 预设,'openai'=聊天补全预设,'reasoning'=推理内容格式化预设)。ST 稳定 API。 */
-  getPresetManager?: (apiId?: string) => STPresetManager | null | undefined;
-  /** 获取当前活跃模型名(部分新版 ST 暴露)。 */
-  getModel?: () => string | undefined;
-  /** 当前在线连接/模型状态串(文本补全或旧版回退)。 */
-  onlineStatus?: string;
-  /** 当前主 API 类型(如 openai / textgenerationwebui 等)。 */
-  mainApi?: string;
   /** 新版宏注册表;预设模式临时改写 {{lastUserMessage}} 用。 */
   macros?: {
     registry?: {
@@ -166,16 +156,6 @@ export interface STContext {
   // 兼容旧式命名
   event_types?: STEventTypes;
   [k: string]: any;
-}
-
-/** ST 预设管理器(getPresetManager 返回对象;仅声明本扩展用到的可选方法)。 */
-export interface STPresetManager {
-  getAllPresets?: () => string[];
-  getSelectedPresetName?: () => string;
-  selectPreset?: (name: string) => void | Promise<void>;
-  findPreset?: (name: string) => unknown;
-  getPresetList?: () => { presets?: unknown[]; preset_names?: Record<string, unknown> | string[] };
-  [k: string]: unknown;
 }
 
 interface STGlobal {

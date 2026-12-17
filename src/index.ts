@@ -15,7 +15,6 @@ import { bindFloorPanel } from '@/floorPanel';
 import { registerPublicInterface } from '@/public/register';
 import { ui } from '@/state/ui';
 import { guardEditableArrowKeys } from '@/st/keyboard';
-import { bindReasoningBinding, syncReasoningFormattingBinding } from '@/st/reasoningBinding';
 import { versionedAssetUrl } from '@/version';
 import { watch } from 'vue';
 // 这两行让 Vite 把全局样式打进 dist/index.css(随后注入 shadow root)
@@ -46,10 +45,6 @@ const HOST_ID = 'bbs-app-host';
     // 召回内部自带向量开关/可用性判断,失败静默降级,绝不影响生成。
     if (!intercepted && shouldRecallForType(type)) {
       await runVectorRecall();
-    }
-    // 放行前最后校对一次推理格式化方案,防止手动切换模型未派发事件导致本轮漏切
-    if (!intercepted) {
-      syncReasoningFormattingBinding();
     }
   } catch (e) {
     console.error('[柏宝书] 生成拦截器异常(放行本次生成)', e);
@@ -154,8 +149,6 @@ function bindMemoryWhenReady(attempt = 0) {
       refreshInjection();
       // 楼内摘要锚点:按设置开关注入(bindFloorPanel 内 watch 开关 + 主题,immediate 首次同步)
       bindFloorPanel();
-      // 推理格式化自动切换:按模型(优先)/预设自动切换 ST 推理内容格式化方案
-      bindReasoningBinding();
       // 后台检测更新(实时比对本地/远端 manifest 版本;失败静默,不阻断启动)
       void checkForUpdate();
       console.log('[柏宝书] 启动链绑定完成');
